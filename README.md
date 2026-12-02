@@ -480,7 +480,7 @@ swanctl ──vici──▶ charon（strongSwan daemon，root）──IKEv2─�
 4. **閒置的 TCP 連線被系統切斷（同時有其他網路政策時）**（1.9.27 起自動處理，[#37](https://github.com/mark22013333/SplitSwan/issues/37)）
    - 現象：開了 TCP keepalive 的連線閒置一段時間後斷線。例：curl 預設 keepalive 60 秒、macOS 預設探測 8 次，FTP 控制連線在上傳約 540 秒時 `Broken pipe`。
    - 成因：macOS 的網路政策層（NECP）在 `net.necp.pass_keepalives=1`（預設）時，會讓 keepalive 探測封包跳過 IPsec。探測封包照路由送進 `utun` 後沒有程式讀取，收不到回應，系統就判定連線失聯。依 XNU 原始碼，系統沒有任何 IP 層政策時不會走到這段，所以只有其他 VPN、Network Extension 或網路過濾軟體正在產生政策時才會發生。已實測 Tailscale 連線中會觸發（政策數 0 → 662，keepalive 5 秒／3 次的連線在 20 秒時以逾時斷線；關閉時同一條連線撐過 60 秒），其他軟體未逐一查證。
-   - App 的處置：輔助程式 `up` 時，若 `net.necp.pass_keepalives` 是預設的 1，就改成 0 並在 `/var/run/splitswan-necp/` 留標記，keepalive 因此會照常經過 IPsec；`down` 時只在有標記時改回 1，使用者自己設定的值不動，重開機也會恢復預設。已實測：Tailscale 連線中（政策數 662）改成 0 後，同一條連線撐過 45 秒；`down` 後值回到 1。需要先到「環境檢查」按系統元件的「更新」。
+   - App 的處置：輔助程式 `up` 時，若 `net.necp.pass_keepalives` 是預設的 1，就改成 0 並在 `/var/db/splitswan-necp/` 留下記有開機時間的標記，keepalive 因此會照常經過 IPsec；`up` 失敗或 `down` 時，只在標記是本次開機留下的才改回 1，使用者自己設定的值不動，重開機也會恢復預設。例外：連線期間使用者自己把值改成 0，斷線時仍會被改回 1。已實測：Tailscale 連線中（政策數 662）改成 0 後，同一條連線撐過 45 秒；`down` 後值回到 1。需要先到「環境檢查」按系統元件的「更新」。
    - 已知取捨：連線期間 keepalive 會跟一般封包一樣受其他軟體的網路政策約束。Apple 預設放行 keepalive 的原因未查證；有「全部封鎖」類政策（`drop_all_level` 大於 0）時的影響未實測。
    - 判斷方式：「環境檢查」頁的「閒置連線（TCP keepalive）」。系統元件是舊版且有其他網路政策時會顯示「可能受影響」；也可以執行 `sysctl net.necp.ip_policy_count net.necp.drop_all_level net.necp.pass_keepalives`。診斷報告也會列出這幾個值。
    - 暫時解法：curl 加 `--no-keepalive`；ssh 改用 `ServerAliveInterval`，並設 `TCPKeepAlive no`（它送的是一般資料封包，會正常加密）；或先關掉其他 VPN／過濾軟體。

@@ -3,24 +3,41 @@ set -euo pipefail
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 ROOT=/usr/local/libexec/splitswan-route-helper
 WORKER=/usr/local/libexec/splitswan-company-backend
-NECP_DIR=/var/run/splitswan-necp
+NECP_DIR=/var/db/splitswan-necp
 NECP_KEY=net.necp.pass_keepalives
 
-# 有其他 VPN 或過濾軟體的網路政策時，macOS 會讓 TCP keepalive 略過 IPsec，閒置連線因此被切斷（#37）。
-# 連線期間把系統預設的 1 改成 0，並留標記；斷線時只還原自己改過的值，使用者自己設定的值不動。
+# 有其他 VPN 或過濾軟體的網路政策時，macOS 在 pass_keepalives=1 會讓 TCP keepalive 略過 IPsec，
+# 送進沒人讀的 utun，閒置連線因此被切斷（#37）。連線期間把系統預設的 1 改成 0，
+# 標記內容是開機時間：重開機後 sysctl 回到預設，舊標記就不再算數，使用者之後自己設定的值不會被改。
+necp_marker_ok() {
+  [ ! -L "$NECP_DIR" ] && [ -d "$NECP_DIR" ] && [ "$(stat -f %u "$NECP_DIR")" = "$(id -u)" ]
+}
+
 keepalive_hold() {
   [ "$(sysctl -n "$NECP_KEY" 2>/dev/null)" = 1 ] || return 0
-  [ -L "$NECP_DIR" ] && return 0
-  [ -d "$NECP_DIR" ] || mkdir -m 700 "$NECP_DIR" || return 0
-  [ "$(stat -f %u "$NECP_DIR")" = "$(id -u)" ] || return 0
-  : >"$NECP_DIR/pass-keepalives" && sysctl -w "$NECP_KEY=0" >/dev/null
+  [ -e "$NECP_DIR" ] || mkdir -m 700 "$NECP_DIR" || return 0
+  necp_marker_ok || return 0
+  sysctl -n kern.boottime >|"$NECP_DIR/pass-keepalives" && sysctl -w "$NECP_KEY=0" >/dev/null
 }
 
 keepalive_release() {
-  [ -L "$NECP_DIR" ] && return 0
-  [ -f "$NECP_DIR/pass-keepalives" ] || return 0
-  if [ "$(sysctl -n "$NECP_KEY" 2>/dev/null)" = 0 ]; then sysctl -w "$NECP_KEY=1" >/dev/null || return 0; fi
+  necp_marker_ok && [ -f "$NECP_DIR/pass-keepalives" ] || return 0
+  if [ "$(cat "$NECP_DIR/pass-keepalives")" = "$(sysctl -n kern.boottime)" ] \
+     && [ "$(sysctl -n "$NECP_KEY" 2>/dev/null)" = 0 ]; then
+    sysctl -w "$NECP_KEY=1" >/dev/null || return 0
+  fi
   rm -f "$NECP_DIR/pass-keepalives"
+}
+
+# 不用 exec：結束後還要還原設定。App 逾時送的 TERM 轉給子程序，讓它照原本的方式收尾並交回輸出
+run_forwarding() {
+  "$@" &
+  local child=$! rc=0
+  trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
+  wait "$child" || rc=$?
+  while kill -0 "$child" 2>/dev/null; do rc=0; wait "$child" || rc=$?; done
+  trap - TERM INT HUP
+  return "$rc"
 }
 
 case "${1:-}" in
@@ -31,10 +48,12 @@ case "${1:-}" in
     [ $# -le 3 ] || exit 2
     case "${2:-auto}" in auto|1|2|3) ;; *) exit 2 ;; esac
     keepalive_hold || true
-    exec "$ROOT" company-up "${2:-auto}" "${3:-}" ;;
+    rc=0; run_forwarding "$ROOT" company-up "${2:-auto}" "${3:-}" || rc=$?
+    [ "$rc" = 0 ] || keepalive_release || true
+    exit "$rc" ;;
   down)
     [ $# -eq 1 ] || exit 2
-    rc=0; "$ROOT" company-down || rc=$?
+    rc=0; run_forwarding "$ROOT" company-down || rc=$?
     keepalive_release || true
     exit "$rc" ;;
   reload|reload-settings)
