@@ -79,9 +79,9 @@ enum DiagnosticReport {
 
     static func keepaliveSummary(_ risk: KeepaliveRisk) -> String {
         switch risk {
-        case .unaffected: return "不受影響：目前沒有其他網路政策，keepalive 會正常經過 VPN"
-        case .possible: return "可能受影響：其他 VPN 或網路過濾軟體目前有網路政策，開了 TCP keepalive 的閒置連線可能被系統切斷"
-        case .unknown: return "無法判斷：這個 macOS 版本讀不到相關設定"
+        case .unaffected: return "不受影響，目前沒有其他網路政策，keepalive 會正常經過 VPN"
+        case .possible: return "可能受影響，其他 VPN 或網路過濾軟體目前有網路政策，開了 TCP keepalive 的閒置連線可能被系統切斷"
+        case .unknown: return "無法判斷，這個 macOS 版本讀不到相關設定"
         }
     }
 

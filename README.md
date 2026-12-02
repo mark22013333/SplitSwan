@@ -477,7 +477,7 @@ swanctl ──vici──▶ charon（strongSwan daemon，root）──IKEv2─�
    - App 的處置：輔助程式 `up` 連上後，用 `route -n get` 檢查 CHILD_SA 每一個遠端網段的路由（IPv6、位址範圍、`/0`，以及與本機網路直接相連網段重疊的會略過）；任一個不是 `utun` 就全部斷線、結束 charon（只結束執行檔路徑相符、而且以 root 執行的那一支；一般結束沒有回應時才強制結束，連線紀錄會提醒必要時重新開機）、重新啟動並載入設定、再連同一台，只做一次。修復期間不發斷線通知。連線紀錄會寫「偵測到路由沒走 VPN，已重啟 strongSwan 並重新連線」；重啟後仍未恢復時，「連線」頁會顯示提示。
 4. **閒置的 TCP 連線被系統切斷（同時有其他網路政策時）**（未解決，[#37](https://github.com/mark22013333/SplitSwan/issues/37)）
    - 現象：開了 TCP keepalive 的連線閒置一段時間後斷線。例：curl 預設 keepalive 60 秒、macOS 預設探測 8 次，FTP 控制連線在上傳約 540 秒時 `Broken pipe`。
-   - 成因：macOS 的網路政策層（NECP）在 `net.necp.pass_keepalives=1`（預設）時，會讓 keepalive 探測封包跳過 IPsec。探測封包照路由送進 `utun` 後沒有程式讀取，收不到回應，系統就判定連線失聯。依 XNU 原始碼，系統沒有任何 IP 層政策時不會走到這段，所以只有其他 VPN、Network Extension 或網路過濾軟體正在產生政策時才會發生；觸發的軟體種類未逐一查證。
+   - 成因：macOS 的網路政策層（NECP）在 `net.necp.pass_keepalives=1`（預設）時，會讓 keepalive 探測封包跳過 IPsec。探測封包照路由送進 `utun` 後沒有程式讀取，收不到回應，系統就判定連線失聯。依 XNU 原始碼，系統沒有任何 IP 層政策時不會走到這段，所以只有其他 VPN、Network Extension 或網路過濾軟體正在產生政策時才會發生。已實測 Tailscale 連線中會觸發（政策數 0 → 662，keepalive 5 秒／3 次的連線在 20 秒時以逾時斷線；關閉時同一條連線撐過 60 秒），其他軟體未逐一查證。
    - 判斷方式：「環境檢查」頁的「閒置連線（TCP keepalive）」顯示「可能受影響」，或執行 `sysctl net.necp.ip_policy_count net.necp.drop_all_level`，任一值大於 0。診斷報告也會列出這幾個值。
    - 暫時解法：curl 加 `--no-keepalive`；ssh 改用 `ServerAliveInterval`，並設 `TCPKeepAlive no`（它送的是一般資料封包，會正常加密）；或先關掉其他 VPN／過濾軟體。
 
