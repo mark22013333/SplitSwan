@@ -118,12 +118,9 @@ final class EnvChecker: ObservableObject {
                               detail: forti ? "正在執行中；用 \(AppInfo.name) 連線前，請先在 FortiClient 斷線" : "未執行"))
 
         // 7. 其他網路政策會讓 TCP keepalive 略過 IPsec（issue #37）
-        let risk = DiagnosticReport.keepaliveRisk(.current())
+        let keepalive = DiagnosticReport.keepaliveCheck(.current(), helperCurrent: installed != nil && installed == bundled)
         list.append(CheckItem(id: "keepalive", title: "閒置連線（TCP keepalive）",
-                              level: risk == .possible ? .warn : .ok,
-                              detail: risk == .possible
-                                ? DiagnosticReport.keepaliveSummary(risk) + "。" + DiagnosticReport.keepaliveWorkaround
-                                : DiagnosticReport.keepaliveSummary(risk)))
+                              level: keepalive.warn ? .warn : .ok, detail: keepalive.detail))
 
         items = list
 

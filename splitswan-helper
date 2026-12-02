@@ -3,6 +3,26 @@ set -euo pipefail
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 ROOT=/usr/local/libexec/splitswan-route-helper
 WORKER=/usr/local/libexec/splitswan-company-backend
+NECP_DIR=/var/run/splitswan-necp
+NECP_KEY=net.necp.pass_keepalives
+
+# 有其他 VPN 或過濾軟體的網路政策時，macOS 會讓 TCP keepalive 略過 IPsec，閒置連線因此被切斷（#37）。
+# 連線期間把系統預設的 1 改成 0，並留標記；斷線時只還原自己改過的值，使用者自己設定的值不動。
+keepalive_hold() {
+  [ "$(sysctl -n "$NECP_KEY" 2>/dev/null)" = 1 ] || return 0
+  [ -L "$NECP_DIR" ] && return 0
+  [ -d "$NECP_DIR" ] || mkdir -m 700 "$NECP_DIR" || return 0
+  [ "$(stat -f %u "$NECP_DIR")" = "$(id -u)" ] || return 0
+  : >"$NECP_DIR/pass-keepalives" && sysctl -w "$NECP_KEY=0" >/dev/null
+}
+
+keepalive_release() {
+  [ -L "$NECP_DIR" ] && return 0
+  [ -f "$NECP_DIR/pass-keepalives" ] || return 0
+  if [ "$(sysctl -n "$NECP_KEY" 2>/dev/null)" = 0 ]; then sysctl -w "$NECP_KEY=1" >/dev/null || return 0; fi
+  rm -f "$NECP_DIR/pass-keepalives"
+}
+
 case "${1:-}" in
   external)
     [ $# -eq 2 ] || exit 2
@@ -10,8 +30,14 @@ case "${1:-}" in
   up)
     [ $# -le 3 ] || exit 2
     case "${2:-auto}" in auto|1|2|3) ;; *) exit 2 ;; esac
+    keepalive_hold || true
     exec "$ROOT" company-up "${2:-auto}" "${3:-}" ;;
-  down|reload|reload-settings)
+  down)
+    [ $# -eq 1 ] || exit 2
+    rc=0; "$ROOT" company-down || rc=$?
+    keepalive_release || true
+    exit "$rc" ;;
+  reload|reload-settings)
     [ $# -eq 1 ] || exit 2
     exec "$ROOT" "company-$1" ;;
   log)
