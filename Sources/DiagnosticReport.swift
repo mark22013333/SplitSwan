@@ -52,6 +52,48 @@ enum DiagnosticReport {
         /// App 動作紀錄檔（app.log）。預設 missing，舊的呼叫端不用改
         var appLog: LogRead = .missing
         var appLogPath: String = ""
+        var necp = NECPState()
+    }
+
+    // MARK: TCP keepalive 與 NECP（issue #37）
+
+    /// 讀不到的值是 nil（較舊或較新的 macOS 可能沒有這個 sysctl）
+    struct NECPState: Equatable {
+        var ipPolicyCount: Int?
+        var dropAllLevel: Int?
+        var passKeepalives: Int?
+    }
+
+    enum KeepaliveRisk: Equatable { case unaffected, possible, unknown }
+
+    /// macOS 的 NECP 在 pass_keepalives=1 時讓 keepalive 探測封包略過 IPsec，
+    /// 但系統沒有任何 IP 層政策、也沒有全部封鎖時，會在那之前提早返回（xnu-12377.1.9 bsd/net/necp.c）。
+    /// 有政策不保證一定略過（還要看政策種類），所以只說「可能」。
+    static func keepaliveRisk(_ s: NECPState) -> KeepaliveRisk {
+        if s.passKeepalives == 0 { return .unaffected }
+        guard let count = s.ipPolicyCount, let dropAll = s.dropAllLevel, s.passKeepalives != nil else { return .unknown }
+        return count > 0 || dropAll > 0 ? .possible : .unaffected
+    }
+
+    static let keepaliveWorkaround = "暫時解法：curl 加 --no-keepalive；ssh 改用 ServerAliveInterval（關閉 TCPKeepAlive）。"
+
+    static func keepaliveSummary(_ s: NECPState) -> String {
+        switch keepaliveRisk(s) {
+        case .unaffected where s.passKeepalives == 0:
+            return "不受影響，net.necp.pass_keepalives 為 0，keepalive 會正常經過 VPN"
+        case .unaffected: return "不受影響，目前沒有其他網路政策，keepalive 會正常經過 VPN"
+        case .possible: return "可能受影響，其他 VPN 或網路過濾軟體目前有網路政策，開了 TCP keepalive 的閒置連線可能被系統切斷"
+        case .unknown: return "無法判斷，這個 macOS 版本讀不到相關設定"
+        }
+    }
+
+    /// 環境檢查那一列。新版系統元件連線期間會把 pass_keepalives 改成 0，有政策也不必使用者處理
+    static func keepaliveCheck(_ s: NECPState, helperCurrent: Bool) -> (warn: Bool, detail: String) {
+        guard keepaliveRisk(s) == .possible else { return (false, keepaliveSummary(s)) }
+        if helperCurrent {
+            return (false, "其他 VPN 或網路過濾軟體目前有網路政策，連線期間會自動調整系統設定，閒置連線不受影響")
+        }
+        return (true, keepaliveSummary(s) + "。更新系統元件後連線時會自動處理。" + keepaliveWorkaround)
     }
 
     /// App 動作紀錄取最後幾行
@@ -265,6 +307,17 @@ enum DiagnosticReport {
         cmd(i.dnsProbe)
         line("HTTPS 連線 https://\(probeHost)：")
         cmd(i.httpsProbe)
+
+        sec("TCP keepalive 與網路政策（NECP）")
+        func value(_ v: Int?) -> String { v.map(String.init) ?? "讀不到" }
+        line("net.necp.ip_policy_count = \(value(i.necp.ipPolicyCount))")
+        line("net.necp.drop_all_level = \(value(i.necp.dropAllLevel))")
+        line("net.necp.pass_keepalives = \(value(i.necp.passKeepalives))")
+        line("判定：\(keepaliveSummary(i.necp))")
+        if keepaliveRisk(i.necp) == .possible {
+            line("新版系統元件連線期間會把 pass_keepalives 改成 0；連線中仍是 1，代表系統元件需要更新。")
+            line(keepaliveWorkaround)
+        }
 
         sec("charon log（\(i.logPath) 最後 \(logTailLines) 行）")
         switch i.charonLog {

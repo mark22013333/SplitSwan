@@ -354,6 +354,7 @@ bash make-dmg.sh          # 編譯並打包成 dist/SplitSwan-<版本>.dmg
 - 輔助程式 `logtrim` 的截斷測試：`bash tools/test-logtrim.sh`（一般權限，在暫存目錄操作副本）。
 - 輔助程式連線失敗原因分類的測試：`bash tools/test-classify.sh`（一般權限，用假的 swanctl 跑副本，不連 VPN）。
 - 輔助程式「路由沒走 utun 時重啟 charon」的測試：`bash tools/test-stale-route.sh`（一般權限，用假的 swanctl、charon、route 跑副本，不連 VPN、不碰真的 charon）。
+- 輔助程式 `up`／`down` 調整 `net.necp.pass_keepalives` 的測試：`bash tools/test-keepalive-hold.sh`（一般權限，用假的 sysctl 與 route-helper 跑副本，不碰真的系統設定）。
 - 自動重連的實機測試：`sudo bash tools/test-dpd.sh`（暫時封鎖閘道，量失聯偵測與恢復秒數；斷線通知要在測試期間人工確認），驗收清單與結果見 [`docs/F1-實機驗收.md`](docs/F1-實機驗收.md)。
 - 開發時可以用 `open build/SplitSwan.app --args -InitialTab settings`（或 `environment`、`about`），直接開在指定分頁。
 - 外掛的單元與整合測試在 `run-tests.sh` 的 `plugins` 組（在暫存目錄放假外掛實跑，不碰 `~/.config/splitswan`）；打卡範例的測試：`bash tools/test-punch-example.sh`。
@@ -438,6 +439,7 @@ swanctl ──vici──▶ charon（strongSwan daemon，root）──IKEv2─�
 | `tools/test-logtrim.sh` | 測試輔助程式的 `logtrim` 截斷（一般權限，使用副本） |
 | `tools/test-classify.sh` | 測試輔助程式的連線失敗原因分類與 `up` 輸出格式（一般權限，使用副本與假 swanctl） |
 | `tools/test-stale-route.sh` | 測試輔助程式 `up` 的路由檢查與重啟 charon（一般權限，使用副本與假 swanctl／charon／route） |
+| `tools/test-keepalive-hold.sh` | 測試輔助程式 `up`／`down` 調整與還原 `net.necp.pass_keepalives`（一般權限，使用副本與假 sysctl） |
 | `build.sh` | 編譯、產生圖示、內附系統元件、ad-hoc 簽章 |
 | `make-dmg.sh` | 打包 .dmg |
 | `splitswan-helper` | root 輔助程式 |
@@ -475,6 +477,13 @@ swanctl ──vici──▶ charon（strongSwan daemon，root）──IKEv2─�
    - 判斷方式：`route -n get <公司主機 IP>` 的 interface 是 `en0` 而不是 `utun`；`sudo swanctl --list-sas` 的 CHILD_SA 收送 bytes 都是 0。
    - 曾觀察到的條件：charon 已連續執行數天、經過多次睡眠喚醒與虛擬網卡增減。只斷線再連線（即使等 `utun` 介面消失）仍然一樣，重新啟動 charon 後路由恢復走 `utun`。
    - App 的處置：輔助程式 `up` 連上後，用 `route -n get` 檢查 CHILD_SA 每一個遠端網段的路由（IPv6、位址範圍、`/0`，以及與本機網路直接相連網段重疊的會略過）；任一個不是 `utun` 就全部斷線、結束 charon（只結束執行檔路徑相符、而且以 root 執行的那一支；一般結束沒有回應時才強制結束，連線紀錄會提醒必要時重新開機）、重新啟動並載入設定、再連同一台，只做一次。修復期間不發斷線通知。連線紀錄會寫「偵測到路由沒走 VPN，已重啟 strongSwan 並重新連線」；重啟後仍未恢復時，「連線」頁會顯示提示。
+4. **閒置的 TCP 連線被系統切斷（同時有其他網路政策時）**（1.9.27 起自動處理，[#37](https://github.com/mark22013333/SplitSwan/issues/37)）
+   - 現象：開了 TCP keepalive 的連線閒置一段時間後斷線。例：curl 預設 keepalive 60 秒、macOS 預設探測 8 次，FTP 控制連線在上傳約 540 秒時 `Broken pipe`。
+   - 成因：macOS 的網路政策層（NECP）在 `net.necp.pass_keepalives=1`（預設）時，會讓 keepalive 探測封包跳過 IPsec。探測封包照路由送進 `utun` 後沒有程式讀取，收不到回應，系統就判定連線失聯。依 XNU 原始碼，系統沒有任何 IP 層政策時不會走到這段，所以只有其他 VPN、Network Extension 或網路過濾軟體正在產生政策時才會發生。已實測 Tailscale 連線中會觸發（政策數 0 → 662，keepalive 5 秒／3 次的連線在 20 秒時以逾時斷線；關閉時同一條連線撐過 60 秒），其他軟體未逐一查證。
+   - App 的處置：輔助程式 `up` 時，若 `net.necp.pass_keepalives` 是預設的 1，就改成 0 並在 `/var/db/splitswan-necp/` 留下記有開機時間的標記，keepalive 因此會照常經過 IPsec；`up` 失敗或 `down` 時，只在標記是本次開機留下的才改回 1，使用者自己設定的值不動，重開機也會恢復預設。例外：連線期間使用者自己把值改成 0，斷線時仍會被改回 1。已實測：Tailscale 連線中（政策數 662）改成 0 後，同一條連線撐過 45 秒；`down` 後值回到 1。需要先到「環境檢查」按系統元件的「更新」。
+   - 已知取捨：連線期間 keepalive 會跟一般封包一樣受其他軟體的網路政策約束。Apple 預設放行 keepalive 的原因未查證；有「全部封鎖」類政策（`drop_all_level` 大於 0）時的影響未實測。
+   - 判斷方式：「環境檢查」頁的「閒置連線（TCP keepalive）」。系統元件是舊版且有其他網路政策時會顯示「可能受影響」；也可以執行 `sysctl net.necp.ip_policy_count net.necp.drop_all_level net.necp.pass_keepalives`。診斷報告也會列出這幾個值。
+   - 暫時解法：curl 加 `--no-keepalive`；ssh 改用 `ServerAliveInterval`，並設 `TCPKeepAlive no`（它送的是一般資料封包，會正常加密）；或先關掉其他 VPN／過濾軟體。
 
 ## 授權
 

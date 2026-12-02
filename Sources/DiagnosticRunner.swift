@@ -132,7 +132,8 @@ final class DiagnosticRunner: ObservableObject {
             charonLog: log,
             logPath: ConfigStore.charonLogPath,
             appLog: appLog,
-            appLogPath: appLogPath)
+            appLogPath: appLogPath,
+            necp: .current())
         let text = DiagnosticReport.build(input, secrets: secrets)
         return (text, DiagnosticReport.fileName(app: AppInfo.name, date: started))
     }
@@ -177,5 +178,29 @@ final class DiagnosticRunner: ObservableObject {
     /// 實作在 ProcessRunner；保留這個名稱給既有呼叫端
     nonisolated static func runLimited(_ exe: String, _ args: [String], timeout: TimeInterval) async -> DiagnosticReport.CommandResult {
         await ProcessRunner.runLimited(exe, args, timeout: timeout)
+    }
+}
+
+extension DiagnosticReport.NECPState {
+    /// 一般使用者權限就能讀，不需 root
+    static func current() -> Self {
+        .init(ipPolicyCount: sysctlInt("net.necp.ip_policy_count"),
+              dropAllLevel: sysctlInt("net.necp.drop_all_level"),
+              passKeepalives: sysctlInt("net.necp.pass_keepalives"))
+    }
+
+    private static func sysctlInt(_ name: String) -> Int? {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0 else { return nil }
+        switch size {
+        case 4:
+            var v: Int32 = 0
+            return sysctlbyname(name, &v, &size, nil, 0) == 0 ? Int(v) : nil
+        case 8:
+            var v: Int64 = 0
+            return sysctlbyname(name, &v, &size, nil, 0) == 0 ? Int(v) : nil
+        default:
+            return nil
+        }
     }
 }
