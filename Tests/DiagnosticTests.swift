@@ -169,6 +169,25 @@ check("app.log 是空的：寫明", DiagnosticReport.build(emptyApp, secrets: []
 var badApp = input; badApp.appLog = .unreadable("沒有讀取權限")
 check("app.log 讀不到：寫明原因", DiagnosticReport.build(badApp, secrets: []).contains("無法讀取紀錄檔：沒有讀取權限"))
 
+// MARK: TCP keepalive 與 NECP（issue #37）
+typealias NS = DiagnosticReport.NECPState
+let risk = DiagnosticReport.keepaliveRisk
+check("沒有政策、沒有全部封鎖 → 不受影響", risk(NS(ipPolicyCount: 0, dropAllLevel: 0, passKeepalives: 1)) == .unaffected)
+check("有 IP 政策 → 可能受影響", risk(NS(ipPolicyCount: 3, dropAllLevel: 0, passKeepalives: 1)) == .possible)
+check("全部封鎖等級 > 0 → 可能受影響", risk(NS(ipPolicyCount: 0, dropAllLevel: 2, passKeepalives: 1)) == .possible)
+check("pass_keepalives=0 → 不受影響（即使有政策）", risk(NS(ipPolicyCount: 3, dropAllLevel: 2, passKeepalives: 0)) == .unaffected)
+check("任一值讀不到 → 無法判斷", risk(NS(ipPolicyCount: nil, dropAllLevel: 0, passKeepalives: 1)) == .unknown
+      && risk(NS(ipPolicyCount: 1, dropAllLevel: 0, passKeepalives: nil)) == .unknown)
+check("報告預設沒讀到值 → 寫「讀不到」與無法判斷", report.contains("===== TCP keepalive 與網路政策（NECP）")
+      && report.contains("net.necp.ip_policy_count = 讀不到") && report.contains("判定：無法判斷"))
+var withPolicy = input; withPolicy.necp = NS(ipPolicyCount: 4, dropAllLevel: 0, passKeepalives: 1)
+let policyReport = DiagnosticReport.build(withPolicy, secrets: [])
+check("有政策 → 報告列出數值、判定可能受影響並附暫時解法", policyReport.contains("net.necp.ip_policy_count = 4")
+      && policyReport.contains("判定：可能受影響") && policyReport.contains("--no-keepalive"))
+var noPolicy = input; noPolicy.necp = NS(ipPolicyCount: 0, dropAllLevel: 0, passKeepalives: 1)
+let noPolicyReport = DiagnosticReport.build(noPolicy, secrets: [])
+check("沒政策 → 判定不受影響、不附暫時解法", noPolicyReport.contains("判定：不受影響") && !noPolicyReport.contains("--no-keepalive"))
+
 // MARK: filelog 設定（規格 §5.3）
 let tuning = ConfigStore.renderCharonTuning()
 check("filelog：路徑", tuning.contains("path = /var/log/splitswan/charon.log") && ConfigStore.charonLogPath == "/var/log/splitswan/charon.log")
