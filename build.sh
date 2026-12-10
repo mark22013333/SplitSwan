@@ -6,8 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 source ./app.env
 
-VERSION="1.9.27"
-BUILD_NUM="54"
+VERSION="1.9.28"
+BUILD_NUM="55"
 APP="build/${APP_NAME}.app"
 C="$APP/Contents"
 
