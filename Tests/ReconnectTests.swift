@@ -333,6 +333,37 @@ check("檢查時間點遞增、第一次 3 秒內、最後一次涵蓋實測最�
       && RouteHealth.checkTimes.last! >= 45 && RouteHealth.checkTimes.last! <= 90)
 check("檢查間隔不小於 5 秒（避免網路變更後密集執行 route）",
       zip(RouteHealth.checkTimes, RouteHealth.checkTimes.dropFirst()).allSatisfy { $1 - $0 >= 5 })
+// 同時連著其他 VPN（例：F5 裝了 0/1、128.0/1 在 utun6）時，只認 SplitSwan 虛擬 IP 所在的介面
+check("知道通道介面：走同一個 utun 算正常", !RouteHealth.isOffTunnel(routeInterface: "utun8", tunnel: "utun8"))
+check("知道通道介面：走別的 VPN 的 utun 算沒走 SplitSwan", RouteHealth.isOffTunnel(routeInterface: "utun6", tunnel: "utun8"))
+check("知道通道介面：走實體介面算沒走", RouteHealth.isOffTunnel(routeInterface: "en0", tunnel: "utun8"))
+check("不知道通道介面：退回任何 VPN 介面都算", !RouteHealth.isOffTunnel(routeInterface: "utun6", tunnel: nil)
+      && RouteHealth.isOffTunnel(routeInterface: "en0", tunnel: nil))
+check("interfaceHolding：非 VPN 介面的位址、不是 IPv4 都回 nil",
+      VPNController.interfaceHolding(ipv4: "127.0.0.1") == nil && VPNController.interfaceHolding(ipv4: "-") == nil
+      && VPNController.interfaceHolding(ipv4: "203.0.113.250") == nil)
+do {  // 正對照：本機若有帶 IPv4 的 utun，用它的位址查回來必須是同一個介面
+    var found: (String, String)?
+    var ifaddr: UnsafeMutablePointer<ifaddrs>?
+    if getifaddrs(&ifaddr) == 0, let first = ifaddr {
+        for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let ifa = ptr.pointee
+            guard let a = ifa.ifa_addr, a.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: ifa.ifa_name)
+            guard name.hasPrefix("utun") else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(a, socklen_t(a.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                found = (String(cString: host), name); break
+            }
+        }
+        freeifaddrs(ifaddr)
+    }
+    if let (ip, name) = found {
+        check("interfaceHolding：實機 \(name) 的位址查回 \(name)", VPNController.interfaceHolding(ipv4: ip) == name)
+    } else {
+        print("  （本機沒有帶 IPv4 的 utun，略過 interfaceHolding 正對照）")
+    }
+}
 check("本機網段讀得到、遮罩都不是 0（實機 getifaddrs）",!VPNController.localIPv4Networks().isEmpty
       && VPNController.localIPv4Networks().allSatisfy { $0.mask != 0 })
 

@@ -29,11 +29,14 @@ enum HostCheckRunner {
         return HostCheck.activeRemoteTS(fromListSas: out)
     }
 
-    static func verify(ips: [String], port: Int?) async -> [HostCheck.IPResult] {
+    /// virtualIP 是 SplitSwan 的虛擬 IP：查得到它所在的介面時，只有走那個介面才算「有走 VPN」
+    /// （同時連著其他 VPN 時，走它們的 utun 不算）；查不到就退回任何 VPN 介面都算
+    static func verify(ips: [String], port: Int?, virtualIP: String? = nil) async -> [HostCheck.IPResult] {
         var out: [HostCheck.IPResult] = []
+        let tunnel = virtualIP.flatMap(VPNController.interfaceHolding(ipv4:))
         for ip in ips {
             let ifname = await routeInterface(ip)
-            let via = ifname.map(ReconnectPolicy.isTunnelInterface) ?? false
+            let via = ifname.map { !RouteHealth.isOffTunnel(routeInterface: $0, tunnel: tunnel) } ?? false
             var portOK: Bool?
             if let port { portOK = await tcpOpen(ip, port: port) }
             out.append(HostCheck.IPResult(ip: ip, interface: ifname, viaTunnel: via, portOK: portOK))

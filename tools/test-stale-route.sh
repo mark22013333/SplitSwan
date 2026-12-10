@@ -105,9 +105,14 @@ echo "       mask: 255.255.255.0"
 echo "  interface: \$iface"
 echo "      flags: <UP,DONE,STATIC>"
 EOF
-# 假 ifconfig：en0 是 FAKE_LAN（「位址 遮罩」，預設 192.0.2.5/24），另有 utun4（虛擬 IP，不算 LAN）與 lo0
+# 假 ifconfig：en0 是 FAKE_LAN（「位址 遮罩」，預設 192.0.2.5/24），另有 utun4（虛擬 IP，不算 LAN）與 lo0。
+# FAKE_OTHER_VPN=1 時多一個別的 VPN 的 utun6；FAKE_VIP_ADDR 改 utun4 的位址（模擬查不到虛擬 IP 所在介面）
 cat >"$RUN/bin/ifconfig" <<EOF
 #!/bin/bash
+if [ "\${FAKE_OTHER_VPN:-0}" = 1 ]; then
+  echo "utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400"
+  echo "	inet 198.51.100.7 --> 198.51.100.7 netmask 0xffffffff"
+fi
 set -- \${FAKE_LAN:-192.0.2.5 0xffffff00}
 echo "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384"
 echo "	inet 127.0.0.1 netmask 0xff000000"
@@ -115,7 +120,7 @@ echo "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500"
 echo "	ether 00:00:5e:00:53:01"
 echo "	inet \$1 netmask \$2 broadcast 192.0.2.255"
 echo "utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400"
-echo "	inet 10.0.0.77 --> 10.0.0.77 netmask 0xffffffff"
+echo "	inet \${FAKE_VIP_ADDR:-10.0.0.77} --> \${FAKE_VIP_ADDR:-10.0.0.77} netmask 0xffffffff"
 EOF
 chmod 755 "$RUN/bin/charon" "$RUN/other/charon" "$RUN/bin/swanctl" "$RUN/bin/route" "$RUN/bin/ifconfig"
 
@@ -300,9 +305,32 @@ out=$(FAKE_VIP_FAIL="1" FAKE_ROUTES="utun4" bash "$RUN/helper" up 1); rc=$?
 s=$?; check "vip 且 charon 不理 TERM：vip vpn1 killed ＋ fixed ＋ ok（實際：$(lines "$out")）" $s
 ! printf '%s\n%s\n' "$OUT8A" "$OUT8B" | grep -qE 'user01|203\.0\.113|192\.0\.2|10\.0\.0'; check "vip 情境輸出不含帳號、閘道與位址" $?
 
+# ---- 9. 同時連著別的 VPN：它的 utun6 有 0/1、128.0/1，SplitSwan 的路由不見時會落到 utun6 ----
+# 只認虛擬 IP（10.0.0.77）所在的 utun4；走 utun6 等同沒走 SplitSwan
+reset_state
+out=$(FAKE_OTHER_VPN=1 FAKE_ROUTES="utun4" bash "$RUN/helper" up 1); rc=$?
+[ "${rc}" = 0 ] && [ "$out" = "ok vpn1" ] && [ "$(starts)" = 0 ]
+s=$?; check "別的 VPN 在、路由走 SplitSwan 的 utun4：只印 ok、不重啟（實際：$(lines "$out")）" $s
+reset_state
+out=$(FAKE_OTHER_VPN=1 FAKE_ROUTES="utun6 utun4" bash "$RUN/helper" up 1); rc=$?; OUT9A=$out
+[ "${rc}" = 0 ] && [ "$out" = "$(printf 'route vpn1 fixed utun6\nok vpn1')" ] && [ "$(starts)" = 1 ]
+s=$?; check "路由落到別的 VPN 的 utun6：重啟修好，route vpn1 fixed utun6（實際：$(lines "$out")）" $s
+reset_state
+out=$(FAKE_OTHER_VPN=1 FAKE_ROUTES="utun6 utun6" bash "$RUN/helper" up 1); rc=$?
+[ "${rc}" = 0 ] && [ "$out" = "$(printf 'route vpn1 bad utun6\nok vpn1')" ]
+s=$?; check "重啟後仍走 utun6：route vpn1 bad utun6（實際：$(lines "$out")）" $s
+reset_state
+out=$(FAKE_OTHER_VPN=1 FAKE_VIP_ADDR=10.0.0.99 FAKE_ROUTES="utun6" bash "$RUN/helper" up 1); rc=$?
+[ "${rc}" = 0 ] && [ "$out" = "ok vpn1" ] && [ "$(starts)" = 0 ]
+s=$?; check "查不到虛擬 IP 所在介面：退回任何 utun 都算，走 utun6 照舊只印 ok（實際：$(lines "$out")）" $s
+reset_state
+out=$(FAKE_ROUTES="utun6 utun4" bash "$RUN/helper" up 1); rc=$?
+[ "$out" = "$(printf 'route vpn1 fixed utun6\nok vpn1')" ]
+s=$?; check "沒有別的 VPN 時走到不存在虛擬 IP 的 utun6 也算錯（實際：$(lines "$out")）" $s
+
 # ---- 7. 相容性：舊版 App 的判斷規則套在新輸出上 ----
 # 舊版 App：結束代碼 0 視為成功；GatewayHistory.shouldRecord 只認整行「fail vpnN」；ConnectFailReason 只認「reason vpnN 代碼」
-for o in "$OUT2" "$OUT3" "$OUT8A"; do
+for o in "$OUT2" "$OUT3" "$OUT8A" "$OUT9A"; do
   printf '%s\n' "$o" | grep -qx 'ok vpn[12]' && ! printf '%s\n' "$o" | grep -qE '^(fail|reason) '
   s=$?; check "情境 2／3 的實際輸出：「ok vpnN」整行仍在，沒有會被舊版當成失敗的行（$(lines "$o")）" $s
 done

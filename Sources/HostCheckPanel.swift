@@ -282,7 +282,7 @@ struct HostCheckPanel: View {
             phase = .failed("130 秒內沒有連上 VPN，請看主畫面的連線紀錄"); return
         }
         phase = .working("檢查路由" + (target.port.map { "與連接埠 \($0)" } ?? "") + "…")
-        let results = await HostCheckRunner.verify(ips: ips, port: target.port)
+        let results = await HostCheckRunner.verify(ips: ips, port: target.port, virtualIP: vpnIP == "-" ? nil : vpnIP)
         // 有 IP 沒走 VPN 時，查目前通道實際的網段，區分「網段尚未生效」與「網段已生效但路由錯」
         var activeTS: String?
         if !results.allSatisfy(\.viaTunnel) { activeTS = await HostCheckRunner.activeRemoteTS() }
