@@ -10,6 +10,9 @@
 #                                並在 ok／fail 之前另起一行：route vpnN fixed|bad|failed <原本的介面>；
 #                                強制結束 charon 時多一行 route vpnN killed；沒有可判斷的網段時 route vpnN skip <略過數>
 #                                （舊版沒有 route 行；App 要能處理兩種格式）
+#                                失敗原因是 vip（本機裝不上虛擬 IP）時重啟 charon 再連一次，另起一行
+#                                vip vpnN fixed|failed（強制結束 charon 時多一行 vip vpnN killed）；
+#                                每次 up 最多重啟一次 charon（舊版沒有 vip 行與 vip 原因代碼）
 #   splitswan-helper down
 #   splitswan-helper log           即時輸出 charon log
 #   splitswan-helper reload        重新載入設定（App 儲存設定後呼叫）
@@ -174,6 +177,9 @@ terminate_all() {
 # 把 swanctl --initiate 的輸出（stdin）分類成一個原因代碼，只輸出代碼本身：
 #   auth        帳號、密碼或 PSK 錯（閘道回 AUTHENTICATION_FAILED、EAP 失敗、PSK 驗證不符）
 #   proposal    加密參數不符（NO_PROPOSAL_CHOSEN）
+#   vip         閘道已配發虛擬 IP，但本機 charon 裝不上 utun（「virtual IP … did not appear on utunN」）。
+#               charon 長時間執行、連線中切換網路後曾出現：它以為建的是 utun6，核心回報 IP 在 utun8，
+#               接著必定再印「no acceptable traffic selectors」，所以要排在 ts 之前。重啟 charon 後恢復
 #   ts          網段不被接受（TS_UNACCEPTABLE）
 #   unreachable 閘道沒回應或連不到（重送放棄、解析不到、送不出封包）
 #   timeout     swanctl --timeout 到了仍未建立
@@ -188,6 +194,8 @@ classify_fail() {
     echo auth
   elif grep -qiE 'NO_PROPOSAL_CHOSEN|no acceptable proposal found|no matching proposal found|received proposals unacceptable|no proposal found' <<<"$t"; then
     echo proposal
+  elif grep -qiE 'installing virtual IP .* failed|virtual IP .* did not appear on' <<<"$t"; then
+    echo vip
   elif grep -qiE 'TS_UNACCEPTABLE|no acceptable traffic selectors|invalid traffic selectors' <<<"$t"; then
     echo ts
   elif grep -qiE 'giving up after [0-9]+ retransmits|peer not responding|unable to resolve|error writing to socket|Network is unreachable|No route to host|Host is down' <<<"$t"; then
@@ -203,12 +211,15 @@ classify_fail() {
 # 最後的「fail vpnN／fail all」由呼叫端照舊印。
 # 原因放在獨立的一行，舊版 App 只認「fail vpnN」整行比對，多一行不影響它。
 # swanctl 輸出先寫到暫存檔（600，用完即清；被中斷時由 trap 清）
+# 失敗原因另外放在 LAST_REASON；第二個參數是 quiet 時不印 reason 行，由呼叫端決定要不要印
 initiate_conn() {
   local c=$1 f reason
+  LAST_REASON=""
   if ! track_tmp; then
     # 建不了暫存檔就不收輸出，照樣連線
     if swan /dev/null --initiate --child corp --ike "$c" --timeout 20; then return 0; fi
-    echo "reason $c unknown"
+    LAST_REASON=unknown
+    [ "${2:-}" = quiet ] || echo "reason $c unknown"
     swan /dev/null --terminate --ike "$c" --force --timeout 5
     return 1
   fi
@@ -219,7 +230,8 @@ initiate_conn() {
   fi
   reason=$(classify_fail <"$f")
   cleanup_tmp
-  echo "reason $c ${reason:-unknown}"
+  LAST_REASON=${reason:-unknown}
+  [ "${2:-}" = quiet ] || echo "reason $c $LAST_REASON"
   swan /dev/null --terminate --ike "$c" --force --timeout 5
   return 1
 }
@@ -320,20 +332,53 @@ route_check() {
 #   結束 charon 時動用了 KILL：另印 route vpnN killed
 #   沒有可判斷的網段：route vpnN skip <略過數>，不做任何處置
 # route 行在 ok／fail 之前另起一行，舊版 App 只認「ok vpnN／fail vpnN」整行，多一行不影響它
+#
+# 連線失敗原因是 vip（本機 charon 裝不上虛擬 IP）：同樣重啟 charon 再連同一台，只做一次。
+#   修好：vip vpnN fixed，接著照常做路由檢查與 ok vpnN
+#   重連失敗：重連那次的 reason 行，接著 vip vpnN failed（呼叫端再印 fail vpnN）
+#   結束 charon 時動用了 KILL：另印 vip vpnN killed
+# 每次 up 最多重啟一次 charon（RESTARTED），否則單台最壞耗時會超過 App 給 up 的時限
+# （VPNController.swift 的 HelperRun.timeout）。vip 已重啟過時，路由仍錯就直接印 route vpnN bad，不再重啟
+RESTARTED=no
+
+# 全部斷線、結束並重新啟動 charon、重新載入設定。$1 是 killed 行的前綴（例：「route vpn1」）
+restart_charon() {
+  local rc
+  terminate_all
+  stop_charon; rc=$?
+  [ "$rc" = 2 ] && echo "$1 killed"
+  start_charon
+  swan /dev/null --load-all --noprompt
+  RESTARTED=yes
+}
+
 try_conn() {
   local c=$1 bad rc
-  initiate_conn "$c" || return 1
+  if ! initiate_conn "$c" quiet; then
+    if [ "$LAST_REASON" != vip ] || [ "$RESTARTED" = yes ]; then
+      echo "reason $c $LAST_REASON"
+      return 1
+    fi
+    restart_charon "vip $c"
+    if ! initiate_conn "$c"; then
+      # initiate_conn 已印 reason 行
+      echo "vip $c failed"
+      return 1
+    fi
+    echo "vip $c fixed"
+  fi
   route_check "$c"; rc=$?
   case "$rc" in
     0) echo "ok $c"; return 0 ;;
     2) echo "route $c skip $REPLY"; echo "ok $c"; return 0 ;;
   esac
   bad=$REPLY
-  terminate_all
-  stop_charon; rc=$?
-  [ "$rc" = 2 ] && echo "route $c killed"
-  start_charon
-  swan /dev/null --load-all --noprompt
+  if [ "$RESTARTED" = yes ]; then
+    echo "route $c bad $bad"
+    echo "ok $c"
+    return 0
+  fi
+  restart_charon "route $c"
   if ! initiate_conn "$c"; then
     # initiate_conn 已印 reason 行
     echo "route $c failed $bad"

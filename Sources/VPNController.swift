@@ -49,6 +49,8 @@ struct HelperStatus: Equatable {
 /// 舊版沒有這一行（解析結果為 nil，畫面維持原本的文字）
 enum ConnectFailReason: String, Equatable, CaseIterable {
     case auth, proposal, ts, timeout, unreachable, unknown
+    /// 閘道已配發虛擬 IP，但本機 strongSwan 裝不上 utun（輔助程式已重啟 strongSwan 再試一次仍失敗才會留下這個原因）
+    case vip
     /// App 端判定：輔助程式超過時限沒有回應、已中止（不是輔助程式印的代碼）
     case helperTimeout = "helper-timeout"
 
@@ -58,6 +60,7 @@ enum ConnectFailReason: String, Equatable, CaseIterable {
         case .auth: return "帳號、密碼或預先共用金鑰（PSK）錯誤"
         case .proposal: return "加密參數與閘道不符"
         case .ts: return "通道網段不被閘道接受"
+        case .vip: return "本機無法建立 VPN 虛擬網卡（已重新啟動 strongSwan 仍失敗，請重新開機）"
         case .timeout: return "協商逾時"
         case .unreachable: return "閘道沒有回應或連不到"
         case .unknown: return "原因不明，請開啟連線紀錄查看"
@@ -180,6 +183,32 @@ enum RouteRepair: Equatable {
     }
 }
 
+/// 輔助程式 `up N` 遇到「閘道已配發虛擬 IP，但本機 strongSwan 裝不上 utun」時，會重啟 strongSwan（charon）
+/// 再連一次，並另起一行「vip vpnN fixed|failed」（強制結束時多一行「vip vpnN killed」）。
+/// 舊版沒有這些行（notes 回空陣列）。成敗仍看結束代碼
+enum VIPRepair {
+    private static func has(_ output: String, gateway n: Int, status: String) -> Bool {
+        output.split(whereSeparator: \.isNewline).contains { line in
+            let p = line.split(separator: " ").map(String.init)
+            return p.count >= 3 && p[0] == "vip" && p[1] == "vpn\(n)" && p[2] == status
+        }
+    }
+
+    /// up N 的輸出中要寫進連線紀錄的句子（依處理順序）
+    static func notes(_ output: String, gateway n: Int) -> [String] {
+        var out: [String] = []
+        if has(output, gateway: n, status: "killed") {
+            out.append("VPN\(n) 重啟 strongSwan 時一般結束沒有回應，已強制結束；若之後連線異常，請重新開機")
+        }
+        if has(output, gateway: n, status: "fixed") {
+            out.append("VPN\(n) 本機無法建立 VPN 虛擬網卡，已重啟 strongSwan 並重新連線")
+        } else if has(output, gateway: n, status: "failed") {
+            out.append("VPN\(n) 本機無法建立 VPN 虛擬網卡，已重啟 strongSwan，但重新連線失敗")
+        }
+        return out
+    }
+}
+
 /// 呼叫輔助程式的時限（A2）。值依子命令與 splitswan-helper 內部的 swanctl --timeout 推得
 struct CompanyAdmissionFailure {
     let code: String
@@ -235,6 +264,8 @@ enum HelperRun {
             // up auto 輪完三台約 95 秒（App 只呼叫 up N）。
             // up N 連上後路由沒走 utun 時會再做一輪：terminate_all 15、結束 charon 最多約 7、啟動 5、
             // initiate 20＋失敗後 terminate 5 秒，單台最壞約 5＋15＋20＋52＝92 秒，仍在時限內。
+            // 連線失敗原因是 vip 時也會重啟再連（同樣 52 秒），但每次 up 最多重啟一次 charon：
+            // 最壞是 5＋15＋（initiate 20＋terminate 5）＋52＝97 秒；允許兩次重啟會超過 120 秒。
             // 路由檢查每次查 SA、ifconfig 與每個可判斷網段各一次 route get（都是本機查詢、毫秒級），共兩輪。
             // 設定頁主機檢查等連線的上限（HostCheckPanel.waitConnected 130 秒）要大於這個值
             return 120
@@ -785,7 +816,7 @@ final class VPNController: ObservableObject {
                 self.recordAttempt(n, address: address, success: code == 0, output: out, started: started)
                 // 輔助程式自動處置過路由（重啟 strongSwan 再連）：寫進連線紀錄；成敗仍照結束代碼判斷
                 let repair = RouteRepair.parse(out, gateway: n)
-                for s in RouteRepair.notes(out, gateway: n) { self.note(s) }
+                for s in VIPRepair.notes(out, gateway: n) + RouteRepair.notes(out, gateway: n) { self.note(s) }
                 if code == 0 {
                     ok = true; self.lastUpAt = Date(); self.note("VPN\(n) 已連線")
                     routeWarning = repair?.warning

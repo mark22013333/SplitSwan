@@ -37,6 +37,12 @@ expect "IKE 加密參數不符" proposal "${INIT}[IKE] received NO_PROPOSAL_CHOS
 expect "CHILD 加密參數不符（本機選不到）" proposal "${INIT}[IKE] no acceptable proposal found\n[IKE] received proposals unacceptable\n${FAILED_TAIL}"
 expect "網段不被接受" ts "${INIT}[IKE] received TS_UNACCEPTABLE notify, no CHILD_SA built\n${FAILED_TAIL}"
 expect "本機找不到可接受的網段" ts "${INIT}[CFG] no acceptable traffic selectors found\n${FAILED_TAIL}"
+# 2026-12-10 實機 log（位址換成虛構值）：charon 以為建了 utun6、核心回報 IP 在 utun8，後面必定接著 TS 訊息
+VIP_FAIL='[IKE] installing new virtual IP 10.0.0.2\n[LIB] created TUN device: utun6\n[KNL] 10.0.0.2 appeared on utun8\n[KNL] virtual IP 10.0.0.2 did not appear on utun6\n[IKE] installing virtual IP 10.0.0.2 failed\n[CFG] selected proposal: ESP:AES_CBC_128/HMAC_SHA2_256_128/NO_EXT_SEQ\n[IKE] no acceptable traffic selectors found\n[IKE] failed to establish CHILD_SA, keeping IKE_SA\n'
+expect "虛擬 IP 裝不上 utun（優先於後面的 TS 訊息）" vip "${INIT}${VIP_FAIL}${FAILED_TAIL}"
+expect "只有「did not appear」一行也算 vip" vip "${INIT}[KNL] virtual IP 10.0.0.2 did not appear on utun6\n${FAILED_TAIL}"
+expect "只有「installing virtual IP … failed」一行也算 vip" vip "${INIT}[IKE] installing virtual IP 10.0.0.2 failed\n${FAILED_TAIL}"
+expect "成功裝上虛擬 IP 不算 vip（正對照）" ts "${INIT}[IKE] installing new virtual IP 10.0.0.2\n[IKE] no acceptable traffic selectors found\n${FAILED_TAIL}"
 expect "閘道沒回應（重送放棄）" unreachable "${INIT}[IKE] retransmit 1 of request with message ID 0\n[IKE] retransmit 2 of request with message ID 0\n[IKE] giving up after 3 retransmits\n[IKE] establishing IKE_SA failed, peer not responding\n${FAILED_TAIL}"
 expect "閘道位址解析不到" unreachable "[IKE] unable to resolve vpn.example.invalid, initiate aborted\n${FAILED_TAIL}"
 expect "送不出封包（沒有路由）" unreachable "${INIT}[NET] error writing to socket: No route to host\n${FAILED_TAIL}"
