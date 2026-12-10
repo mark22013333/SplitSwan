@@ -9,6 +9,7 @@
 #   5. charon 不理 TERM：5 秒後改送 KILL
 #   6. 修復途中被 TERM（App 逾時）：卡住的子程序跟著結束、不留暫存檔
 #   7. 相容性：舊版 App 只認「ok vpnN／fail vpnN」整行，新的 route 行不影響
+#   8. 連線失敗原因是 vip（本機裝不上虛擬 IP）：重啟 charon 再連一次；每次 up 最多重啟一次
 # 範例網段用虛構的 10.0.0.x；全部只在暫存目錄內操作，結束時清掉；設 KEEP_TMP=1 可保留。
 set -uo pipefail
 SRC="$(cd "$(dirname "$0")/.." && pwd)/tools/external-vpn/company-backend"
@@ -62,6 +63,10 @@ case "\$*" in
     echo "\$ike" >>"$RUN/state/initiates"
     n=\$(wc -l <"$RUN/state/initiates" | tr -d ' ')
     if [ -n "\${FAKE_HANG_INIT_AT:-}" ] && [ "\$n" -ge "\$FAKE_HANG_INIT_AT" ]; then exec -a "\$FAKE_MARK" /bin/sleep 300; fi
+    # FAKE_VIP_FAIL：第幾次 initiate 回「虛擬 IP 裝不上 utun」（空白分隔，例："1 2"）
+    case " \${FAKE_VIP_FAIL:-} " in
+      *" \$n "*) echo "[KNL] virtual IP 10.0.0.77 did not appear on utun6"; echo "[IKE] no acceptable traffic selectors found"; exit 1 ;;
+    esac
     if [ -n "\${FAKE_INIT_FAIL_AT:-}" ] && [ "\$n" -ge "\$FAKE_INIT_FAIL_AT" ]; then
       echo "[IKE] giving up after 3 retransmits"; echo "[IKE] establishing IKE_SA failed, peer not responding (203.0.113.20)"; exit 1
     fi
@@ -257,9 +262,47 @@ for spec in "FAKE_ROUTE_HANG=1|route -n get" "FAKE_HANG=--list-sas|swanctl --lis
 done
 [ "$(starts)" = 1 ]; check "第二次 initiate 卡住的情境確實走過重啟（charon 啟動 1 次，正對照）" $?
 
+# ---- 8. 虛擬 IP 裝不上 utun（vip）→ 重啟 charon 再連一次 ----
+inits() { tr "\n" " " <"$RUN/state/initiates"; }
+reset_state
+out=$(FAKE_VIP_FAIL="1" FAKE_ROUTES="utun4" bash "$RUN/helper" up 1); rc=$?; OUT8A=$out
+[ "${rc}" = 0 ] && [ "$out" = "$(printf 'vip vpn1 fixed\nok vpn1')" ]
+s=$?; check "vip 一次後重啟成功：vip vpn1 fixed ＋ ok vpn1（實際：$(lines "$out")）" $s
+new=$(pids_by_path "$RUN/bin/charon")
+[ "$(starts)" = 1 ] && ! kill -0 "${OLD}" 2>/dev/null && [ -n "${new}" ] && [ "${new}" != "${OLD}" ]
+check "vip：舊 charon（PID ${OLD}）已結束、新的已啟動（PID ${new:-無}）" $?
+kill -0 "${DECOY}" 2>/dev/null; check "vip：誘餌仍在" $?
+[ "$(inits)" = "vpn1 vpn1 " ]; check "vip：重新連的是同一台（initiate：$(inits)）" $?
+
+reset_state
+out=$(FAKE_VIP_FAIL="1 2" bash "$RUN/helper" up 1); rc=$?; OUT8B=$out
+[ "${rc}" = 1 ] && [ "$out" = "$(printf 'reason vpn1 vip\nvip vpn1 failed\nfail vpn1')" ] && [ "$(starts)" = 1 ]
+s=$?; check "重啟後仍 vip：reason ＋ vip vpn1 failed ＋ fail，只重啟一次（實際：$(lines "$out")，啟動 $(starts) 次）" $s
+
+reset_state
+out=$(FAKE_VIP_FAIL="1" FAKE_ROUTES="en0" bash "$RUN/helper" up 1); rc=$?
+[ "${rc}" = 0 ] && [ "$out" = "$(printf 'vip vpn1 fixed\nroute vpn1 bad en0\nok vpn1')" ] && [ "$(starts)" = 1 ] && [ "$(inits)" = "vpn1 vpn1 " ]
+s=$?; check "vip 修好後路由仍錯：不再重啟第二次，直接 route bad（實際：$(lines "$out")，啟動 $(starts) 次）" $s
+
+reset_state
+out=$(FAKE_VIP_FAIL="1 2 3" FAKE_ROUTES="utun4" bash "$RUN/helper" up auto); rc=$?
+[ "${rc}" = 0 ] && [ "$out" = "$(printf 'reason vpn1 vip\nvip vpn1 failed\nreason vpn2 vip\nok vpn3')" ] && [ "$(starts)" = 1 ] && [ "$(inits)" = "vpn1 vpn1 vpn2 vpn3 " ]
+s=$?; check "up auto：整輪只重啟一次，vpn2 的 vip 不再重啟（實際：$(lines "$out")，initiate：$(inits)）" $s
+
+reset_state
+out=$(FAKE_INIT_FAIL_AT=1 bash "$RUN/helper" up 2); rc=$?
+[ "${rc}" = 1 ] && [ "$out" = "$(printf 'reason vpn2 unreachable\nfail vpn2')" ] && [ "$(starts)" = 0 ] && kill -0 "${OLD}" 2>/dev/null
+s=$?; check "非 vip 的失敗不重啟、reason 行照印（實際：$(lines "$out")）" $s
+
+reset_state 1
+out=$(FAKE_VIP_FAIL="1" FAKE_ROUTES="utun4" bash "$RUN/helper" up 1); rc=$?
+[ "${rc}" = 0 ] && [ "$out" = "$(printf 'vip vpn1 killed\nvip vpn1 fixed\nok vpn1')" ] && ! kill -0 "${OLD}" 2>/dev/null
+s=$?; check "vip 且 charon 不理 TERM：vip vpn1 killed ＋ fixed ＋ ok（實際：$(lines "$out")）" $s
+! printf '%s\n%s\n' "$OUT8A" "$OUT8B" | grep -qE 'user01|203\.0\.113|192\.0\.2|10\.0\.0'; check "vip 情境輸出不含帳號、閘道與位址" $?
+
 # ---- 7. 相容性：舊版 App 的判斷規則套在新輸出上 ----
 # 舊版 App：結束代碼 0 視為成功；GatewayHistory.shouldRecord 只認整行「fail vpnN」；ConnectFailReason 只認「reason vpnN 代碼」
-for o in "$OUT2" "$OUT3"; do
+for o in "$OUT2" "$OUT3" "$OUT8A"; do
   printf '%s\n' "$o" | grep -qx 'ok vpn[12]' && ! printf '%s\n' "$o" | grep -qE '^(fail|reason) '
   s=$?; check "情境 2／3 的實際輸出：「ok vpnN」整行仍在，沒有會被舊版當成失敗的行（$(lines "$o")）" $s
 done

@@ -49,6 +49,8 @@ struct HelperStatus: Equatable {
 /// 舊版沒有這一行（解析結果為 nil，畫面維持原本的文字）
 enum ConnectFailReason: String, Equatable, CaseIterable {
     case auth, proposal, ts, timeout, unreachable, unknown
+    /// 閘道已配發虛擬 IP，但本機 strongSwan 裝不上 utun（輔助程式已重啟 strongSwan 再試一次仍失敗才會留下這個原因）
+    case vip
     /// App 端判定：輔助程式超過時限沒有回應、已中止（不是輔助程式印的代碼）
     case helperTimeout = "helper-timeout"
 
@@ -58,6 +60,7 @@ enum ConnectFailReason: String, Equatable, CaseIterable {
         case .auth: return "帳號、密碼或預先共用金鑰（PSK）錯誤"
         case .proposal: return "加密參數與閘道不符"
         case .ts: return "通道網段不被閘道接受"
+        case .vip: return "本機無法建立 VPN 虛擬網卡（已重新啟動 strongSwan 仍失敗，請重新開機）"
         case .timeout: return "協商逾時"
         case .unreachable: return "閘道沒有回應或連不到"
         case .unknown: return "原因不明，請開啟連線紀錄查看"
@@ -180,6 +183,32 @@ enum RouteRepair: Equatable {
     }
 }
 
+/// 輔助程式 `up N` 遇到「閘道已配發虛擬 IP，但本機 strongSwan 裝不上 utun」時，會重啟 strongSwan（charon）
+/// 再連一次，並另起一行「vip vpnN fixed|failed」（強制結束時多一行「vip vpnN killed」）。
+/// 舊版沒有這些行（notes 回空陣列）。成敗仍看結束代碼
+enum VIPRepair {
+    private static func has(_ output: String, gateway n: Int, status: String) -> Bool {
+        output.split(whereSeparator: \.isNewline).contains { line in
+            let p = line.split(separator: " ").map(String.init)
+            return p.count >= 3 && p[0] == "vip" && p[1] == "vpn\(n)" && p[2] == status
+        }
+    }
+
+    /// up N 的輸出中要寫進連線紀錄的句子（依處理順序）
+    static func notes(_ output: String, gateway n: Int) -> [String] {
+        var out: [String] = []
+        if has(output, gateway: n, status: "killed") {
+            out.append("VPN\(n) 重啟 strongSwan 時一般結束沒有回應，已強制結束；若之後連線異常，請重新開機")
+        }
+        if has(output, gateway: n, status: "fixed") {
+            out.append("VPN\(n) 本機無法建立 VPN 虛擬網卡，已重啟 strongSwan 並重新連線")
+        } else if has(output, gateway: n, status: "failed") {
+            out.append("VPN\(n) 本機無法建立 VPN 虛擬網卡，已重啟 strongSwan，但重新連線失敗")
+        }
+        return out
+    }
+}
+
 /// 呼叫輔助程式的時限（A2）。值依子命令與 splitswan-helper 內部的 swanctl --timeout 推得
 struct CompanyAdmissionFailure {
     let code: String
@@ -235,6 +264,8 @@ enum HelperRun {
             // up auto 輪完三台約 95 秒（App 只呼叫 up N）。
             // up N 連上後路由沒走 utun 時會再做一輪：terminate_all 15、結束 charon 最多約 7、啟動 5、
             // initiate 20＋失敗後 terminate 5 秒，單台最壞約 5＋15＋20＋52＝92 秒，仍在時限內。
+            // 連線失敗原因是 vip 時也會重啟再連（同樣 52 秒），但每次 up 最多重啟一次 charon：
+            // 最壞是 5＋15＋（initiate 20＋terminate 5）＋52＝97 秒；允許兩次重啟會超過 120 秒。
             // 路由檢查每次查 SA、ifconfig 與每個可判斷網段各一次 route get（都是本機查詢、毫秒級），共兩輪。
             // 設定頁主機檢查等連線的上限（HostCheckPanel.waitConnected 130 秒）要大於這個值
             return 120
@@ -279,6 +310,30 @@ enum ReconnectPolicy {
     /// 是不是 VPN 自己的介面（連線、斷線時會增減，不能當成「換網路」）
     static func isTunnelInterface(_ name: String) -> Bool {
         name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("ppp")
+    }
+}
+
+/// 已連線時檢查通道網段的路由有沒有走 VPN（純邏輯）。
+/// 連線中切換網路後曾觀察到：charon 自行 reauth 失敗，但舊 SA 仍是 ESTABLISHED、本機位址已更新成新網路，
+/// 所以比對 IP 看不出異常；遠端網段的路由卻走實體介面，畫面顯示已連線、流量沒進通道
+enum RouteHealth {
+    /// 本機實體介面直接相連的網段（DiagnosticReport.ipv4 的表示法）
+    struct LocalNet: Equatable {
+        let address: UInt32
+        let mask: UInt32
+    }
+
+    /// 網路變更後檢查路由的時間點（秒，從網路變更算起）。charon 自行 reauth 期間狀態是 connecting、不檢查，
+    /// 放棄後才會回到「已連線但路由沒走 VPN」；實測放棄時間 20、29 秒，各不相同，所以排到 60 秒
+    static let checkTimes: [TimeInterval] = [3, 10, 20, 30, 45, 60]
+
+    /// 要查路由的位址：沿用 DiagnosticReport.targets 的推導，扣掉落在本機網段內的
+    /// （家用 LAN 或 VM 網路與通道網段重疊時，本來就走實體介面，不可當成異常；輔助程式的路由檢查同樣略過）
+    static func targets(remoteTS: String, localNets: [LocalNet]) -> [String] {
+        DiagnosticReport.targets(remoteTS: remoteTS).filter { t in
+            guard let ip = DiagnosticReport.ipv4(t) else { return false }
+            return !localNets.contains { $0.mask != 0 && ip & $0.mask == $0.address & $0.mask }
+        }
     }
 }
 
@@ -701,13 +756,35 @@ final class VPNController: ObservableObject {
         scheduleIPCheck(after: 3)
     }
 
+    /// 網路變更後的檢查：seconds 秒後比對 IP，接著在 RouteHealth.checkTimes 各時間點檢查路由
+    /// （charon 自行 reauth 要重送數次才放棄，通道可能過一陣子才壞）。一旦觸發重建，剩下的檢查取消；
+    /// 新的網路變更會取消這一輪、從頭排
     private func scheduleIPCheck(after seconds: UInt64) {
         pathDebounce?.cancel()
         pathDebounce = Task {
             try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             guard !Task.isCancelled else { return }
-            self.checkLocalIPChanged()
+            if self.checkLocalIPChanged() { return }
+            var elapsed = TimeInterval(seconds)
+            for t in RouteHealth.checkTimes where t >= elapsed {
+                try? await Task.sleep(nanoseconds: UInt64((t - elapsed) * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                elapsed = t
+                if await self.checkRoutesAfterPathChange() { return }
+            }
         }
+    }
+
+    /// 已連線且 SA 本機 IP 跟目前網路一致，但通道網段的路由走實體介面 → 重建通道。觸發重建回傳 true。
+    /// 只在網路變更後呼叫：連線動作剛結束時（afterOpRecheck）不檢查，輔助程式回報路由修不好（route bad）時
+    /// 才不會反覆重建
+    private func checkRoutesAfterPathChange() async -> Bool {
+        guard wantConnected, state.isConnected, opTask == nil else { return false }
+        guard let bad = await Self.offTunnelInterface(remoteTS: settings.remoteTS) else { return false }
+        guard wantConnected, state.isConnected, opTask == nil else { return false }
+        backoffStep = 0
+        rebuild(reason: "網路改變後通道網段的路由沒走 VPN（走 \(bad)）")
+        return true
     }
 
     /// 重試要連哪些閘道：手動指定單台就重試同一台，否則自動輪替
@@ -720,14 +797,16 @@ final class VPNController: ObservableObject {
         GatewayHistory.order(gateways: settings.gateways, history: history, now: Date())
     }
 
-    /// 主要介面的 IPv4 跟 SA 的本機 IP 不同 → 換了網路，重建通道
-    private func checkLocalIPChanged() {
-        guard wantConnected, state.isConnected, let saIP = status.localIP else { return }
-        if opTask != nil { recheckAfterOp = true; return }
+    /// 主要介面的 IPv4 跟 SA 的本機 IP 不同 → 換了網路，重建通道。觸發重建回傳 true
+    @discardableResult
+    private func checkLocalIPChanged() -> Bool {
+        guard wantConnected, state.isConnected, let saIP = status.localIP else { return false }
+        if opTask != nil { recheckAfterOp = true; return false }
         let current = Self.primaryIPv4s()
-        guard !current.isEmpty, !current.contains(saIP) else { return }
+        guard !current.isEmpty, !current.contains(saIP) else { return false }
         backoffStep = 0
         rebuild(reason: "網路改變（\(saIP) → \(current.first ?? "?")）")
+        return true
     }
 
     // MARK: 協調器
@@ -785,7 +864,7 @@ final class VPNController: ObservableObject {
                 self.recordAttempt(n, address: address, success: code == 0, output: out, started: started)
                 // 輔助程式自動處置過路由（重啟 strongSwan 再連）：寫進連線紀錄；成敗仍照結束代碼判斷
                 let repair = RouteRepair.parse(out, gateway: n)
-                for s in RouteRepair.notes(out, gateway: n) { self.note(s) }
+                for s in VIPRepair.notes(out, gateway: n) + RouteRepair.notes(out, gateway: n) { self.note(s) }
                 if code == 0 {
                     ok = true; self.lastUpAt = Date(); self.note("VPN\(n) 已連線")
                     routeWarning = repair?.warning
@@ -933,6 +1012,45 @@ final class VPNController: ObservableObject {
             }
         }
         return result
+    }
+
+    /// 本機非 VPN 介面（含 bridge 的 VM 網路）的 IPv4 網段
+    nonisolated static func localIPv4Networks() -> [RouteHealth.LocalNet] {
+        var result: [RouteHealth.LocalNet] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
+        defer { freeifaddrs(ifaddr) }
+        func numeric(_ sa: UnsafeMutablePointer<sockaddr>) -> UInt32? {
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0
+            else { return nil }
+            return DiagnosticReport.ipv4(String(cString: host))
+        }
+        for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let ifa = ptr.pointee
+            guard let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET), let nm = ifa.ifa_netmask else { continue }
+            let flags = Int32(ifa.ifa_flags)
+            guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0,
+                  !ReconnectPolicy.isTunnelInterface(String(cString: ifa.ifa_name)) else { continue }
+            // getnameinfo 讀遮罩時需要位址族群，ifa_netmask 的 sa_family 有時是 0
+            var mask = sockaddr_in()
+            memcpy(&mask, nm, min(Int(nm.pointee.sa_len), MemoryLayout<sockaddr_in>.size))
+            let m = UInt32(bigEndian: mask.sin_addr.s_addr)
+            guard let a = numeric(addr) else { continue }
+            result.append(RouteHealth.LocalNet(address: a, mask: m))
+        }
+        return result
+    }
+
+    /// 通道網段中第一個路由沒走 VPN 介面的位址所走的介面；都正常或沒有可檢查的位址回 nil。
+    /// route get 是本機查詢（毫秒級），每個位址限時 3 秒，不需要 root
+    nonisolated static func offTunnelInterface(remoteTS: String) async -> String? {
+        for t in RouteHealth.targets(remoteTS: remoteTS, localNets: localIPv4Networks()) {
+            let r = await ProcessRunner.execute("/sbin/route", ["-n", "get", t], timeout: 3, qos: .utility)
+            guard !r.timedOut, let iface = DiagnosticReport.interface(fromRoute: r.output) else { continue }
+            if !ReconnectPolicy.isTunnelInterface(iface) { return iface }
+        }
+        return nil
     }
 
     // MARK: 呼叫輔助程式
