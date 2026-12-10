@@ -335,6 +335,14 @@ enum RouteHealth {
             return !localNets.contains { $0.mask != 0 && ip & $0.mask == $0.address & $0.mask }
         }
     }
+
+    /// 某個通道網段的路由介面算不算「沒走 SplitSwan」。tunnel 是虛擬 IP 所在的介面：
+    /// 知道時只認它（同時連著其他 VPN 時，它們的 0/1、128.0/1 也是 utun，SplitSwan 的路由不見了照樣會落到那裡）；
+    /// 不知道時（舊版輔助程式沒有虛擬 IP、或查不到介面）退回「任何 VPN 介面都算」
+    static func isOffTunnel(routeInterface: String, tunnel: String?) -> Bool {
+        if let tunnel { return routeInterface != tunnel }
+        return !ReconnectPolicy.isTunnelInterface(routeInterface)
+    }
 }
 
 /// 輔助程式 up N 的路由自我修復期間，暫停 F2 斷線計時（純邏輯，方便單獨測試）。
@@ -780,10 +788,12 @@ final class VPNController: ObservableObject {
     /// 才不會反覆重建
     private func checkRoutesAfterPathChange() async -> Bool {
         guard wantConnected, state.isConnected, opTask == nil else { return false }
-        guard let bad = await Self.offTunnelInterface(remoteTS: settings.remoteTS) else { return false }
+        guard case .connected(_, let vip) = state else { return false }
+        guard let bad = await Self.offTunnelInterface(remoteTS: settings.remoteTS, virtualIP: vip == "-" ? nil : vip)
+        else { return false }
         guard wantConnected, state.isConnected, opTask == nil else { return false }
         backoffStep = 0
-        rebuild(reason: "網路改變後通道網段的路由沒走 VPN（走 \(bad)）")
+        rebuild(reason: "網路改變後通道網段的路由沒走 SplitSwan 的通道（走 \(bad)）")
         return true
     }
 
@@ -1044,11 +1054,30 @@ final class VPNController: ObservableObject {
 
     /// 通道網段中第一個路由沒走 VPN 介面的位址所走的介面；都正常或沒有可檢查的位址回 nil。
     /// route get 是本機查詢（毫秒級），每個位址限時 3 秒，不需要 root
-    nonisolated static func offTunnelInterface(remoteTS: String) async -> String? {
+    nonisolated static func offTunnelInterface(remoteTS: String, virtualIP: String?) async -> String? {
+        let tunnel = virtualIP.flatMap(interfaceHolding(ipv4:))
         for t in RouteHealth.targets(remoteTS: remoteTS, localNets: localIPv4Networks()) {
             let r = await ProcessRunner.execute("/sbin/route", ["-n", "get", t], timeout: 3, qos: .utility)
             guard !r.timedOut, let iface = DiagnosticReport.interface(fromRoute: r.output) else { continue }
-            if !ReconnectPolicy.isTunnelInterface(iface) { return iface }
+            if RouteHealth.isOffTunnel(routeInterface: iface, tunnel: tunnel) { return iface }
+        }
+        return nil
+    }
+
+    /// 擁有這個 IPv4 位址的 VPN 介面（utun／ipsec／ppp）；沒有就回 nil
+    nonisolated static func interfaceHolding(ipv4 target: String) -> String? {
+        guard let want = DiagnosticReport.ipv4(target) else { return nil }
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let ifa = ptr.pointee
+            guard let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: ifa.ifa_name)
+            guard ReconnectPolicy.isTunnelInterface(name) else { continue }
+            var sin = sockaddr_in()
+            memcpy(&sin, addr, min(Int(addr.pointee.sa_len), MemoryLayout<sockaddr_in>.size))
+            if UInt32(bigEndian: sin.sin_addr.s_addr) == want { return name }
         }
         return nil
     }

@@ -245,13 +245,13 @@ initiate_conn() {
 # 暫存檔也記不進 TMPFILES，逾時中止時會留下孤兒與暫存檔
 
 # 連線 c 的 CHILD_SA 遠端網段，整理成「要查路由的網路位址」清單，放在 RESULT（空白分隔），
-# 略過的數量放在 SKIPPED。只取位址，不輸出 swanctl 原始內容（含帳號）。略過：
+# 略過的數量放在 SKIPPED，虛擬 IP 所在的 utun 放在 TUNNEL（查不到是空字串）。只取位址，不輸出 swanctl 原始內容（含帳號）。略過：
 #   - IPv6、位址範圍（a..b）、/0、認不得的格式
 #   - 網路位址落在本機實體介面（非 utun、非 lo）直接相連的網段內：家用 LAN 與通道網段重疊時，
 #     route get 本來就會走 en0，不能據此判斷 charon 裝錯路由
 remote_nets() {
   local c=$1 fs fif
-  RESULT=""; SKIPPED=0
+  RESULT=""; SKIPPED=0; TUNNEL=""
   track_tmp || return 0
   fs=$REPLY
   track_tmp || { cleanup_tmp; return 0; }
@@ -261,7 +261,8 @@ remote_nets() {
   # 第一個檔是 ifconfig：收集非 utun／lo 介面的 IPv4 位址與遮罩。
   # 第二個檔是 SA：CHILD_SA 的遠端網段行是「    remote 10.0.0.0/24 10.1.0.0/16」，
   # IKE 那行是「remote '<身分>' @ …」（第二欄有引號），整行不算。
-  # 輸出每個網段一行：「N <位址>」要查、「S」略過
+  # IKE 的 local 行最後一欄是「[<虛擬IP>]」，用 ifconfig 找出擁有它的 utun。
+  # 輸出每個網段一行：「N <位址>」要查、「S」略過；最後一行「T <介面>」是通道介面
   RESULT=$(awk '
     function ip2n(s,  a) { split(s, a, "."); return ((a[1] * 256 + a[2]) * 256 + a[3]) * 256 + a[4] }
     function hex2n(h,  i, v) { h = tolower(h); sub(/^0x/, "", h); v = 0
@@ -272,7 +273,11 @@ remote_nets() {
     FILENAME == ARGV[1] {
       if ($0 ~ /^[^ \t]/) { ifc = $1; sub(/:$/, "", ifc) }
       if ($1 == "inet" && $3 == "netmask" && ifc !~ /^(utun|lo)/) { k++; lan[k] = ip2n($2); lanp[k] = prefix(hex2n($4)) }
+      if ($1 == "inet" && ifc ~ /^utun/) tun[$2] = ifc
       next
+    }
+    $1 == "local" && substr($2, 1, 1) == "\047" && $NF ~ /^\[[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\]$/ {
+      v = substr($NF, 2, length($NF) - 2); if (v in tun) tunnel = tun[v]
     }
     $1 == "remote" && substr($2, 1, 1) != "\047" {
       for (i = 2; i <= NF; i++) {
@@ -284,9 +289,11 @@ remote_nets() {
         for (j = 1; j <= k; j++) if (lanp[j] > 0 && same(x, lan[j], lanp[j])) inlan = 1
         if (inlan) { print "S" } else { print "N " a[1] }
       }
-    }' "$fif" "$fs")
+    }
+    END { if (tunnel != "") print "T " tunnel }' "$fif" "$fs")
   cleanup_tmp
   SKIPPED=$(printf '%s\n' "$RESULT" | grep -c '^S$')
+  TUNNEL=$(printf '%s\n' "$RESULT" | awk '$1=="T"{print $2; exit}')
   RESULT=$(printf '%s\n' "$RESULT" | awk '$1=="N"{printf "%s ", $2}')
 }
 
@@ -302,8 +309,10 @@ route_iface() {
 }
 
 # 檢查連線 c 每一個可判斷的遠端網段的路由。
-#   回 0：全部走 utun（查不到介面的網段當作正常）
-#   回 1：至少一個不是 utun，錯的介面放在 REPLY
+#   回 0：全部走通道（查不到介面的網段當作正常）
+#   回 1：至少一個沒走通道，錯的介面放在 REPLY
+# 「通道」是虛擬 IP 所在的 utun（TUNNEL）。同時連著其他 VPN 時，它們的 0/1、128.0/1 也是 utun，
+# SplitSwan 的路由不見了照樣會落到那裡，所以知道 TUNNEL 時只認它；查不到時退回任何 utun 都算
 #   回 2：有網段但全部略過（沒有可判斷的），略過數放在 REPLY，不做任何處置
 # route get 的次數等於可判斷的網段數，每次是本機查詢、約數毫秒
 route_check() {
@@ -315,7 +324,11 @@ route_check() {
     judged=$((judged + 1))
     route_iface "$net"
     [ -z "$RESULT" ] && continue
-    case "$RESULT" in utun*) continue ;; esac
+    if [ -n "$TUNNEL" ]; then
+      [ "$RESULT" = "$TUNNEL" ] && continue
+    else
+      case "$RESULT" in utun*) continue ;; esac
+    fi
     REPLY=$RESULT
     return 1
   done
