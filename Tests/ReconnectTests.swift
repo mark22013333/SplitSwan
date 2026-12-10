@@ -315,6 +315,23 @@ check("vip fixed（結束代碼 0）：沒有失敗原因、照樣記成功", Co
       && GatewayHistory.shouldRecord(gateway: 1, success: true, output: vipFixedOut, interrupted: false))
 check("reason 行的 vip 代碼解析為 .vip", ConnectFailReason.parse("reason vpn2 vip\nfail vpn2", gateway: 2) == .vip)
 
+// MARK: 網路變更後的路由檢查（RouteHealth）
+let lan = RouteHealth.LocalNet(address: DiagnosticReport.ipv4("192.168.3.135")!, mask: 0xFFFFFF00)
+let hotspot = RouteHealth.LocalNet(address: DiagnosticReport.ipv4("172.20.10.2")!, mask: 0xFFFFFFF0)
+check("沒有重疊：每個網段都檢查（/24 取網路位址＋1、/32 取本身）",
+      RouteHealth.targets(remoteTS: "10.0.1.0/24, 203.0.113.7/32", localNets: [lan]) == ["10.0.1.1", "203.0.113.7"])
+check("與家用 LAN 重疊的網段略過，其餘照查",
+      RouteHealth.targets(remoteTS: "192.168.3.0/24, 10.0.1.0/24", localNets: [lan]) == ["10.0.1.1"])
+check("熱點 172.20.10.0/28：只略過落在熱點網段內的位址",
+      RouteHealth.targets(remoteTS: "172.20.10.0/28, 172.20.0.0/16", localNets: [hotspot]) == ["172.20.0.1"])
+check("/0、IPv6、空字串：沒有可檢查的位址",
+      RouteHealth.targets(remoteTS: "0.0.0.0/0, fd00::/64", localNets: []).isEmpty && RouteHealth.targets(remoteTS: "", localNets: []).isEmpty)
+check("遮罩 0 的本機網段不當成涵蓋全部",
+      RouteHealth.targets(remoteTS: "10.0.1.0/24", localNets: [RouteHealth.LocalNet(address: 0, mask: 0)]) == ["10.0.1.1"])
+check("第二次檢查晚於 charon reauth 放棄的時間（實測約 20 秒）", RouteHealth.secondCheck > 20 && RouteHealth.secondCheck < 60)
+check("本機網段讀得到、遮罩都不是 0（實機 getifaddrs）",!VPNController.localIPv4Networks().isEmpty
+      && VPNController.localIPv4Networks().allSatisfy { $0.mask != 0 })
+
 // killed、skip 行（取自 tools/test-stale-route.sh 的實際輸出）
 let killedOut = "route vpn1 killed\nroute vpn1 fixed en0\nok vpn1"
 let skipOut = "route vpn1 skip 3\nok vpn1"

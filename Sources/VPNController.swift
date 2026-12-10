@@ -313,6 +313,29 @@ enum ReconnectPolicy {
     }
 }
 
+/// 已連線時檢查通道網段的路由有沒有走 VPN（純邏輯）。
+/// 連線中切換網路後曾觀察到：charon 自行 reauth 失敗，但舊 SA 仍是 ESTABLISHED、本機位址已更新成新網路，
+/// 所以比對 IP 看不出異常；遠端網段的路由卻走實體介面，畫面顯示已連線、流量沒進通道
+enum RouteHealth {
+    /// 本機實體介面直接相連的網段（DiagnosticReport.ipv4 的表示法）
+    struct LocalNet: Equatable {
+        let address: UInt32
+        let mask: UInt32
+    }
+
+    /// 網路變更後第二次檢查路由的時間（秒）。實測 charon reauth 重送 3 次、約 20 秒後放棄
+    static let secondCheck: TimeInterval = 25
+
+    /// 要查路由的位址：沿用 DiagnosticReport.targets 的推導，扣掉落在本機網段內的
+    /// （家用 LAN 或 VM 網路與通道網段重疊時，本來就走實體介面，不可當成異常；輔助程式的路由檢查同樣略過）
+    static func targets(remoteTS: String, localNets: [LocalNet]) -> [String] {
+        DiagnosticReport.targets(remoteTS: remoteTS).filter { t in
+            guard let ip = DiagnosticReport.ipv4(t) else { return false }
+            return !localNets.contains { $0.mask != 0 && ip & $0.mask == $0.address & $0.mask }
+        }
+    }
+}
+
 /// 輔助程式 up N 的路由自我修復期間，暫停 F2 斷線計時（純邏輯，方便單獨測試）。
 /// 修復的樣子是：up 還在跑、狀態先變成已連線，接著輔助程式斷線並重啟 strongSwan，再連一次。
 /// 判準：up 進行中、而且這次 up 期間曾觀察到已連線，之後又沒連上 → 暫停。
@@ -732,13 +755,32 @@ final class VPNController: ObservableObject {
         scheduleIPCheck(after: 3)
     }
 
+    /// 網路變更後的檢查：seconds 秒後比對 IP 與路由，RouteHealth.secondCheck 秒時再看一次路由
+    /// （charon 自行 reauth 要重送數次才放棄，3 秒時通道可能還沒壞）。一旦觸發重建，剩下的檢查取消
     private func scheduleIPCheck(after seconds: UInt64) {
         pathDebounce?.cancel()
         pathDebounce = Task {
             try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             guard !Task.isCancelled else { return }
-            self.checkLocalIPChanged()
+            if self.checkLocalIPChanged() { return }
+            if await self.checkRoutesAfterPathChange() { return }
+            let rest = RouteHealth.secondCheck > TimeInterval(seconds) ? RouteHealth.secondCheck - TimeInterval(seconds) : 0
+            try? await Task.sleep(nanoseconds: UInt64(rest * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            _ = await self.checkRoutesAfterPathChange()
         }
+    }
+
+    /// 已連線且 SA 本機 IP 跟目前網路一致，但通道網段的路由走實體介面 → 重建通道。觸發重建回傳 true。
+    /// 只在網路變更後呼叫：連線動作剛結束時（afterOpRecheck）不檢查，輔助程式回報路由修不好（route bad）時
+    /// 才不會反覆重建
+    private func checkRoutesAfterPathChange() async -> Bool {
+        guard wantConnected, state.isConnected, opTask == nil else { return false }
+        guard let bad = await Self.offTunnelInterface(remoteTS: settings.remoteTS) else { return false }
+        guard wantConnected, state.isConnected, opTask == nil else { return false }
+        backoffStep = 0
+        rebuild(reason: "網路改變後通道網段的路由沒走 VPN（走 \(bad)）")
+        return true
     }
 
     /// 重試要連哪些閘道：手動指定單台就重試同一台，否則自動輪替
@@ -751,14 +793,16 @@ final class VPNController: ObservableObject {
         GatewayHistory.order(gateways: settings.gateways, history: history, now: Date())
     }
 
-    /// 主要介面的 IPv4 跟 SA 的本機 IP 不同 → 換了網路，重建通道
-    private func checkLocalIPChanged() {
-        guard wantConnected, state.isConnected, let saIP = status.localIP else { return }
-        if opTask != nil { recheckAfterOp = true; return }
+    /// 主要介面的 IPv4 跟 SA 的本機 IP 不同 → 換了網路，重建通道。觸發重建回傳 true
+    @discardableResult
+    private func checkLocalIPChanged() -> Bool {
+        guard wantConnected, state.isConnected, let saIP = status.localIP else { return false }
+        if opTask != nil { recheckAfterOp = true; return false }
         let current = Self.primaryIPv4s()
-        guard !current.isEmpty, !current.contains(saIP) else { return }
+        guard !current.isEmpty, !current.contains(saIP) else { return false }
         backoffStep = 0
         rebuild(reason: "網路改變（\(saIP) → \(current.first ?? "?")）")
+        return true
     }
 
     // MARK: 協調器
@@ -964,6 +1008,45 @@ final class VPNController: ObservableObject {
             }
         }
         return result
+    }
+
+    /// 本機非 VPN 介面（含 bridge 的 VM 網路）的 IPv4 網段
+    nonisolated static func localIPv4Networks() -> [RouteHealth.LocalNet] {
+        var result: [RouteHealth.LocalNet] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
+        defer { freeifaddrs(ifaddr) }
+        func numeric(_ sa: UnsafeMutablePointer<sockaddr>) -> UInt32? {
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0
+            else { return nil }
+            return DiagnosticReport.ipv4(String(cString: host))
+        }
+        for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let ifa = ptr.pointee
+            guard let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET), let nm = ifa.ifa_netmask else { continue }
+            let flags = Int32(ifa.ifa_flags)
+            guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0,
+                  !ReconnectPolicy.isTunnelInterface(String(cString: ifa.ifa_name)) else { continue }
+            // getnameinfo 讀遮罩時需要位址族群，ifa_netmask 的 sa_family 有時是 0
+            var mask = sockaddr_in()
+            memcpy(&mask, nm, min(Int(nm.pointee.sa_len), MemoryLayout<sockaddr_in>.size))
+            let m = UInt32(bigEndian: mask.sin_addr.s_addr)
+            guard let a = numeric(addr) else { continue }
+            result.append(RouteHealth.LocalNet(address: a, mask: m))
+        }
+        return result
+    }
+
+    /// 通道網段中第一個路由沒走 VPN 介面的位址所走的介面；都正常或沒有可檢查的位址回 nil。
+    /// route get 是本機查詢（毫秒級），每個位址限時 3 秒，不需要 root
+    nonisolated static func offTunnelInterface(remoteTS: String) async -> String? {
+        for t in RouteHealth.targets(remoteTS: remoteTS, localNets: localIPv4Networks()) {
+            let r = await ProcessRunner.execute("/sbin/route", ["-n", "get", t], timeout: 3, qos: .utility)
+            guard !r.timedOut, let iface = DiagnosticReport.interface(fromRoute: r.output) else { continue }
+            if !ReconnectPolicy.isTunnelInterface(iface) { return iface }
+        }
+        return nil
     }
 
     // MARK: 呼叫輔助程式
