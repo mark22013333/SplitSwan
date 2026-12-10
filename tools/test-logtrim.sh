@@ -1,12 +1,18 @@
 #!/bin/bash
 # 輔助程式 logtrim 的副本測試（規格 §5.3）：一般使用者權限即可，不需要 sudo。
 #   bash tools/test-logtrim.sh
-# 把 splitswan-helper 複製一份，log 路徑換成 mktemp 暫存目錄、拿掉 chown root:wheel，
+# logtrim 由包裝程式 splitswan-helper 檢查參數後交給 worker（tools/external-vpn/company-backend，
+# 安裝成 /usr/local/libexec/splitswan-company-backend）執行。
+# 把 worker 複製一份，log 路徑換成 mktemp 暫存目錄、拿掉 chown root:wheel 與「必須是 root」的檢查，
 # 驗證：就地截斷成約 1 MB、inode 不變、沒有空洞、小檔不動、拒絕 symlink／hard link／參數、不留暫存檔。
+# 包裝程式只測「帶參數、未知子命令 → exit 2」：這兩條路徑在 exec worker 之前就結束，不會碰到系統檔案。
 # 全部只在暫存目錄內操作，結束時清掉；設 KEEP_TMP=1 可保留暫存目錄方便檢查。
 set -uo pipefail
-SRC="$(cd "$(dirname "$0")/.." && pwd)/splitswan-helper"
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+SRC="$REPO/tools/external-vpn/company-backend"
+WRAPPER="$REPO/splitswan-helper"
 [ -f "$SRC" ] || { echo "找不到 $SRC"; exit 1; }
+[ -f "$WRAPPER" ] || { echo "找不到 $WRAPPER"; exit 1; }
 RUN=$(mktemp -d "${TMPDIR:-/tmp}/splitswan-logtrim.XXXXXX") || exit 1
 if [ "${KEEP_TMP:-0}" = 1 ]; then echo "暫存目錄保留在 $RUN"; else trap 'command rm -r "$RUN"' EXIT; fi
 
@@ -16,9 +22,11 @@ mk() {  # 情境名 → 產生指向 $RUN/<名>/logdir 的 helper 副本，印�
   local d="$RUN/$1"; mkdir -p "$d"
   sed -e "s#^LOGDIR=/var/log/splitswan#LOGDIR=$d/logdir#" \
       -e 's/chown root:wheel "\$LOGDIR" && //' -e 's/chown root:wheel "\$LOGFILE" && //' \
-      -e 's/install -d -o root -g wheel -m 755/install -d -m 755/' "$SRC" >"$d/helper"
+      -e 's/install -d -o root -g wheel -m 755/install -d -m 755/' -e '/root worker required/d' "$SRC" >"$d/helper"
   # 正對照：確認路徑真的換掉了，否則會動到系統的 /var/log
   grep -q "^LOGDIR=$d/logdir\$" "$d/helper" || { echo "副本路徑替換失敗"; exit 1; }
+  # 正對照：root 檢查與 chown 都拿掉了（沒拿掉時一般使用者會在檢查處就失敗，測不到 logtrim 本身）
+  ! grep -qE 'root worker required|chown root:wheel "\$LOG(DIR|FILE)" &&' "$d/helper" || { echo "副本的 root 檢查或 chown 沒有拿掉"; exit 1; }
   echo "$d"
 }
 fill() {  # 檔案 bytes：用編號行灌到指定大小
@@ -78,11 +86,19 @@ ln "$T" "$d/logdir/charon.log"
 bash "$d/helper" logtrim >/dev/null; rc=$?
 [ "$rc" != 0 ] && [ "$(md5 -q "$T")" = "$m1" ]; check "log 檔有多個 hard link → 拒絕，內容不變" $?
 
-# 7. 參數與白名單
+# 7. 參數與白名單：worker 本身
 d=$(mk args); bash "$d/helper" logtrim /etc/passwd >/dev/null 2>&1; rc=$?
-[ "$rc" = 2 ] && [ ! -e "$d/logdir" ]; check "logtrim 帶參數 → exit 2、不動作" $?
+[ "$rc" = 2 ] && [ ! -e "$d/logdir" ]; check "worker：logtrim 帶參數 → exit 2、不動作" $?
 bash "$d/helper" bogus >/dev/null 2>&1; rc=$?
-[ "$rc" = 2 ]; check "未知子命令仍拒絕" $?
+[ "$rc" = 2 ]; check "worker：未知子命令仍拒絕" $?
+
+# 8. 包裝程式（App 實際呼叫的入口）：在交給 worker 之前就拒絕
+bash "$WRAPPER" logtrim /etc/passwd >/dev/null 2>&1; rc=$?
+[ "$rc" = 2 ]; check "包裝程式：logtrim 帶參數 → exit 2（實際 ${rc}）" $?
+bash "$WRAPPER" bogus >/dev/null 2>&1; rc=$?
+[ "$rc" = 2 ]; check "包裝程式：未知子命令 → exit 2（實際 ${rc}）" $?
+grep -qE '^[[:space:]]*status\|sas\|logtrim\)' "$WRAPPER" && grep -q 'exec "\$WORKER" "\$1"' "$WRAPPER"
+check "包裝程式把 logtrim 交給 worker（測 worker 副本才有意義，正對照）" $?
 
 echo "通過 ${pass}，失敗 ${fail}"
 [ "$fail" = 0 ]
