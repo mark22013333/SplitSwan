@@ -323,8 +323,9 @@ enum RouteHealth {
         let mask: UInt32
     }
 
-    /// 網路變更後第二次檢查路由的時間（秒）。實測 charon reauth 重送 3 次、約 20 秒後放棄
-    static let secondCheck: TimeInterval = 25
+    /// 網路變更後檢查路由的時間點（秒，從網路變更算起）。charon 自行 reauth 期間狀態是 connecting、不檢查，
+    /// 放棄後才會回到「已連線但路由沒走 VPN」；實測放棄時間 20、29 秒，各不相同，所以排到 60 秒
+    static let checkTimes: [TimeInterval] = [3, 10, 20, 30, 45, 60]
 
     /// 要查路由的位址：沿用 DiagnosticReport.targets 的推導，扣掉落在本機網段內的
     /// （家用 LAN 或 VM 網路與通道網段重疊時，本來就走實體介面，不可當成異常；輔助程式的路由檢查同樣略過）
@@ -755,19 +756,22 @@ final class VPNController: ObservableObject {
         scheduleIPCheck(after: 3)
     }
 
-    /// 網路變更後的檢查：seconds 秒後比對 IP 與路由，RouteHealth.secondCheck 秒時再看一次路由
-    /// （charon 自行 reauth 要重送數次才放棄，3 秒時通道可能還沒壞）。一旦觸發重建，剩下的檢查取消
+    /// 網路變更後的檢查：seconds 秒後比對 IP，接著在 RouteHealth.checkTimes 各時間點檢查路由
+    /// （charon 自行 reauth 要重送數次才放棄，通道可能過一陣子才壞）。一旦觸發重建，剩下的檢查取消；
+    /// 新的網路變更會取消這一輪、從頭排
     private func scheduleIPCheck(after seconds: UInt64) {
         pathDebounce?.cancel()
         pathDebounce = Task {
             try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             guard !Task.isCancelled else { return }
             if self.checkLocalIPChanged() { return }
-            if await self.checkRoutesAfterPathChange() { return }
-            let rest = RouteHealth.secondCheck > TimeInterval(seconds) ? RouteHealth.secondCheck - TimeInterval(seconds) : 0
-            try? await Task.sleep(nanoseconds: UInt64(rest * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            _ = await self.checkRoutesAfterPathChange()
+            var elapsed = TimeInterval(seconds)
+            for t in RouteHealth.checkTimes where t >= elapsed {
+                try? await Task.sleep(nanoseconds: UInt64((t - elapsed) * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                elapsed = t
+                if await self.checkRoutesAfterPathChange() { return }
+            }
         }
     }
 

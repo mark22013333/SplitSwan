@@ -328,7 +328,11 @@ check("/0、IPv6、空字串：沒有可檢查的位址",
       RouteHealth.targets(remoteTS: "0.0.0.0/0, fd00::/64", localNets: []).isEmpty && RouteHealth.targets(remoteTS: "", localNets: []).isEmpty)
 check("遮罩 0 的本機網段不當成涵蓋全部",
       RouteHealth.targets(remoteTS: "10.0.1.0/24", localNets: [RouteHealth.LocalNet(address: 0, mask: 0)]) == ["10.0.1.1"])
-check("第二次檢查晚於 charon reauth 放棄的時間（實測約 20 秒）", RouteHealth.secondCheck > 20 && RouteHealth.secondCheck < 60)
+check("檢查時間點遞增、第一次 3 秒內、最後一次涵蓋實測最晚的 reauth 放棄時間（29 秒）並留餘裕",
+      RouteHealth.checkTimes == RouteHealth.checkTimes.sorted() && RouteHealth.checkTimes.first! <= 3
+      && RouteHealth.checkTimes.last! >= 45 && RouteHealth.checkTimes.last! <= 90)
+check("檢查間隔不小於 5 秒（避免網路變更後密集執行 route）",
+      zip(RouteHealth.checkTimes, RouteHealth.checkTimes.dropFirst()).allSatisfy { $1 - $0 >= 5 })
 check("本機網段讀得到、遮罩都不是 0（實機 getifaddrs）",!VPNController.localIPv4Networks().isEmpty
       && VPNController.localIPv4Networks().allSatisfy { $0.mask != 0 })
 
