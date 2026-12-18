@@ -784,6 +784,8 @@ enum ExternalVPNPlanner {
         let endpoints = tunnelEndpoints(current.routes, interface: tunnel)
         var skipped: [String] = [], rerouted: [String] = []
         for server in entry.servers {
+            // link-local 只能經原本網卡送出，IPv4 通道接不走；VPN 接管 IPv6 另由 ipv6Takeover 擋下。
+            if isIPv6LinkLocal(server) { continue }
             guard let ip = try? ExternalIPv4(server) else { throw ExternalVPNIssue.baselineDNSIPv6(server) }
             guard !tunnelDNS.contains(where: { $0.servers.contains(server) }) else {
                 throw ExternalVPNIssue.dnsOverlap(server)
@@ -842,6 +844,14 @@ enum ExternalVPNPlanner {
         let after = try PropertyListSerialization.data(fromPropertyList: dictionary, format: .binary, options: 0)
         changes.append(ExternalDNSChange(key: entry.key, before: entry.value, after: after))
         return ExternalDNSPlan(changes: changes, preserved: nil, skippedEndpointDNS: skipped, reroutedDNS: rerouted)
+    }
+
+    static func isIPv6LinkLocal(_ server: String) -> Bool {
+        let parts = server.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 1 || !parts[1].isEmpty else { return false }
+        var address = in6_addr()
+        guard inet_pton(AF_INET6, String(parts[0]), &address) == 1 else { return false }
+        return withUnsafeBytes(of: &address) { $0[0] == 0xfe && $0[1] & 0xc0 == 0x80 }
     }
 
     enum BaselineDNSRoute: Equatable {

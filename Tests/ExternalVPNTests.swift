@@ -175,6 +175,29 @@ check("改成多個內部網域時移除過期比對順序", multipleDomains["Su
 publicDNSState.routes.append(route("8.8.4.4/32"))
 check("內部 DNS 被實體精確路由接管時拒絕分流", rejected { try ExternalVPNPlanner.dnsPlan(pending, current: publicDNSState, tunnel: "ppp0") })
 
+// 路由器以 IPv6 RA 下發的 link-local DNS 綁在原本網卡上，不會被 IPv4 通道接管。
+func withPhysicalServers(_ servers: [String]) -> (ExternalVPNSession, ExternalNetworkSnapshot) {
+    let entry = ExternalDNSEntry(key: physicalDNS.key, interface: "en0", value: plist(["ServerAddresses": servers]))
+    var base = baseline()
+    base.dns[0] = entry
+    let session = ExternalVPNSession(owner: 501, baseline: base, profile: ExternalVPNProfile())
+    var state = connected()
+    state.dns[0] = entry
+    return (session, state)
+}
+for servers in [["192.0.2.1", "fe80::6c3a:ffff:fe9b:e964"], ["fe80::1%en0", "192.0.2.1"]] {
+    let (session, state) = withPhysicalServers(servers)
+    check("原本 DNS 含 link-local IPv6 仍可分流 \(servers)", !rejected { try ExternalVPNPlanner.dnsPlan(session, current: state, tunnel: "ppp0") })
+}
+let (onlyLinkLocal, onlyLinkLocalState) = withPhysicalServers(["fe80::1"])
+check("原本 DNS 只有 link-local IPv6 也可分流", !rejected { try ExternalVPNPlanner.dnsPlan(onlyLinkLocal, current: onlyLinkLocalState, tunnel: "ppp0") })
+let (globalV6, globalV6State) = withPhysicalServers(["192.0.2.1", "2001:db8::53"])
+check("原本 DNS 含全域 IPv6 仍拒絕", rejected { try ExternalVPNPlanner.dnsPlan(globalV6, current: globalV6State, tunnel: "ppp0") })
+for invalid in ["fe80::zz", "fec0::1", "fe80::1%", "febf::1x"] {
+    check("非 link-local 或無效位址不放行 \(invalid)", !ExternalVPNPlanner.isIPv6LinkLocal(invalid))
+}
+check("fe80::/10 上界判定", ExternalVPNPlanner.isIPv6LinkLocal("febf::1") && ExternalVPNPlanner.isIPv6LinkLocal("FE80::1%en0"))
+
 let recovery = FakeRuntime(); let recoveryEngine = ExternalVPNEngine(runtime: recovery)
 var active = try! recoveryEngine.prepare(owner: 501, profile: ExternalVPNProfile())
 recovery.state = connected(); active = attempt(recoveryEngine, active)
