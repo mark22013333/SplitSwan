@@ -452,6 +452,16 @@ enum CompanyVPNText {
         return CompanyIdentity(daemon: daemon, ikeID: ikeID, childID: childID, vip: vip, interface: owners[0],
                                peer: try ExternalIPv4(remote[0][0]), local: try ExternalIPv4(local[0][0]), selectors: try selectors(ranges[0]))
     }
+    // 歸屬看 daemon 與連線名稱，不比對 SA 編號：mobike = no 時 charon 會自行重新認證，編號會變，途中新舊 SA 並存。
+    static func validateStop(_ text: String, lease: CompanyLease, daemon: String) throws {
+        guard let expected = lease.daemon, daemon == expected else {
+            throw CompanyVPNError.recovery("daemon 身分已變更，未終止不明 SA")
+        }
+        let headers = text.split(separator: "\n").filter { !$0.hasPrefix(" ") }
+        guard !headers.isEmpty, headers.allSatisfy({ $0.hasPrefix("vpn\(lease.policy.slot): #") }) else {
+            throw CompanyVPNError.recovery("發現不屬於本次公司的 SA，未終止其他連線")
+        }
+    }
     static func plugins(_ text: String) throws -> Set<String> {
         let lines = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         let found = lines.filter { $0.hasPrefix("loaded plugins:") }
