@@ -173,6 +173,66 @@ terminate_all() {
   done
 }
 
+# ---- 斷線後補回 DHCP 派發的 DNS ----
+# strongSwan 的 osx-attr 連線時把閘道配發的 DNS 插到主要網卡的動態 DNS 最前面，斷線時刪掉第一個相同的位址。
+# 連線期間 DHCP 續租會把清單換成路由器派發的內容；閘道與路由器剛好配同一個 DNS 時，刪到的就是路由器那筆，
+# 要到下次續租才恢復，自動分流會因為 DNS 中途改變而撤回。
+
+# sc_read <鍵>：把 scutil show 的輸出放進暫存檔，路徑在 REPLY
+sc_read() {
+  track_tmp || return 1
+  run_bg "$REPLY" bash -c 'printf "%s\n" "$1" | scutil' _ "show $1"
+}
+
+# 從 sc_read 的輸出取 ServerAddresses，空白分隔放在 RESULT；沒有這個陣列時回傳 1
+dns_servers() {
+  grep -q 'ServerAddresses : <array>' "$REPLY" || return 1
+  RESULT=$(awk '/ServerAddresses : <array>/{f=1;next} /}/{f=0} f{printf "%s ", $3}' "$REPLY")
+}
+
+# 只在 DHCP 派發的 DNS 有缺、且清單沒有其他來源的 IPv4 時寫入。手動指定 DNS 或主要出口不是實體網卡時不動
+restore_dhcp_dns() {
+  local iface service dhcp current extra="" missing=no d
+  sc_read State:/Network/Global/IPv4 || return 0
+  iface=$(awk '$1=="PrimaryInterface"{print $3}' "$REPLY")
+  service=$(awk '$1=="PrimaryService"{print $3}' "$REPLY")
+  [[ $iface =~ ^en[0-9]+$ && $service =~ ^[0-9A-Fa-f-]{36}$ ]] || return 0
+  sc_read "Setup:/Network/Service/$service/DNS" || return 0
+  if dns_servers; then return 0; fi
+  track_tmp && run_bg "$REPLY" ipconfig getpacket "$iface" || return 0
+  dhcp=$(sed -n 's/^domain_name_server (ip_mult): {\(.*\)}$/\1/p' "$REPLY" | sed 's/, */ /g')
+  [[ $dhcp =~ ^[0-9.]+(\ [0-9.]+)*$ ]] || return 0
+  # macOS 發布 DNS 時會略過 0.0.0.0，留著比對會永遠判成有缺
+  dhcp=" $dhcp "; while [[ $dhcp == *" 0.0.0.0 "* ]]; do dhcp=${dhcp/ 0.0.0.0 / }; done
+  dhcp=${dhcp# }; dhcp=${dhcp% }
+  sc_read "State:/Network/Service/$service/DNS" || return 0
+  dns_servers || return 0
+  current=$RESULT
+  for d in $current; do
+    case " $dhcp " in *" $d "*) continue ;; esac
+    [[ $d =~ ^[0-9A-Fa-f:]+(%[a-z0-9]+)?$ && $d == *:* ]] || return 0
+    extra="$extra $d"
+  done
+  for d in $dhcp; do
+    case " $current " in *" $d "*) ;; *) missing=yes ;; esac
+  done
+  [ "$missing" = yes ] || return 0
+  run_bg /dev/null bash -c 'printf "get %s\nd.add ServerAddresses * %s\nset %s\n" "$1" "$2" "$1" | scutil' _ \
+    "State:/Network/Service/$service/DNS" "$dhcp$extra"
+}
+
+# 有 SA 時，charon 可能在 terminate 返回後才刪 DNS，所以多查幾次（最多約 1 秒）
+disconnect_all() {
+  local tries=1 i
+  track_tmp && swan "$REPLY" --list-sas && [ -s "$REPLY" ] && tries=5
+  terminate_all
+  for ((i = 1; i <= tries; i++)); do
+    [ "$i" = 1 ] || sleep 0.25
+    restore_dhcp_dns
+  done
+  return 0
+}
+
 # >>> 連線與失敗分類（tools/test-classify.sh 會擷取這一段離線測試，標記行不要改）
 # 把 swanctl --initiate 的輸出（stdin）分類成一個原因代碼，只輸出代碼本身：
 #   auth        帳號、密碼或 PSK 錯（閘道回 AUTHENTICATION_FAILED、EAP 失敗、PSK 驗證不符）
@@ -529,7 +589,7 @@ case "${1:-}" in
       *) echo "invalid target" >&2; exit 2 ;;
     esac ;;
   down)
-    charon_running && terminate_all
+    charon_running && disconnect_all
     echo "ok down" ;;
   log)
     # App 內的連線紀錄會長時間串流。App 結束、當機或被強制結束時都要跟著停，

@@ -67,6 +67,81 @@ printf '%s\\n' "${{STRONGSWAN_CONF:-normal}}" >> '{charon_env}'
     check('normal mode 只載入 credentials，不預載自動啟動連線', normal.returncode == 0 and '--load-creds --noprompt' in normal_calls and '--load-all' not in normal_calls and '--load-conns' not in normal_calls)
     check('normal mode 恢復正常 daemon 設定', charon_env.read_text().splitlines()[-1] == 'normal')
 
+
+    # osx-attr 斷線時刪掉第一個相同的位址；連線期間 DHCP 續租過，刪到的就是路由器派發的那筆
+    dns_root = root / 'dns'
+    dns_bin = dns_root / 'bin'
+    dns_bin.mkdir(parents=True)
+    service = '00000000-0000-4000-8000-000000000001'
+    executable(dns_bin / 'pgrep', '#!/bin/sh\necho 1\n')
+    executable(dns_bin / 'ipconfig', f'#!/bin/sh\n[ "$1" = getpacket ] && cat "{dns_root}/packet"\nexit 0\n')
+    executable(dns_bin / 'swanctl', f"""#!/bin/sh
+case "$*" in
+  *--list-sas*) cat '{dns_root}/sas' ;;
+  *--terminate*vpn1*) ( [ -f '{dns_root}/slow' ] && sleep 0.4; cp '{dns_root}/after' '{dns_root}/dns' ) >/dev/null 2>&1 & [ -f '{dns_root}/slow' ] || wait ;;
+esac
+""")
+    executable(dns_bin / 'scutil', f"""#!/usr/bin/env python3
+import json, pathlib, sys
+root = pathlib.Path('{dns_root}')
+loaded = False
+pending = None
+for line in sys.stdin.read().splitlines():
+    words = line.split()
+    if words[0] == 'show':
+        if words[1].endswith('Global/IPv4'):
+            print('<dictionary> {{\\n  PrimaryInterface : ' + (root / 'interface').read_text() + '\\n  PrimaryService : {service}\\n}}')
+        else:
+            name = 'setup' if words[1].startswith('Setup:') else 'dns'
+            value = json.loads((root / name).read_text())
+            if value is None:
+                print('  No such key')
+            else:
+                print('<dictionary> {{\\n  SearchDomains : <array> {{\\n    0 : example.test\\n  }}\\n  ServerAddresses : <array> {{')
+                for index, address in enumerate(value):
+                    print(f'    {{index}} : {{address}}')
+                print('  }}\\n}}')
+    elif words[0] == 'get':
+        loaded = words[1] == 'State:/Network/Service/{service}/DNS'
+    elif words[:3] == ['d.add', 'ServerAddresses', '*']:
+        pending = words[3:]
+    elif words[0] == 'set':
+        assert words[1] == 'State:/Network/Service/{service}/DNS'
+        assert loaded, '沒有先 get 會遺失 SearchDomains 等欄位'
+        (root / 'dns').write_text(json.dumps(pending))
+        (root / 'writes').open('a').write('x')
+""")
+    dns_text = worker_text.replace(str(bin_dir), str(dns_bin))
+    dns_worker = dns_root / 'worker'
+    executable(dns_worker, dns_text)
+    def disconnect(after, before=None, dhcp='192.0.2.53, 198.51.100.53', setup=None, interface='en0', connected=True, slow=False):
+        (dns_root / 'dns').write_text(json.dumps(after if before is None else before))
+        (dns_root / 'after').write_text(json.dumps(after))
+        (dns_root / 'setup').write_text(json.dumps(setup))
+        (dns_root / 'interface').write_text(interface)
+        (dns_root / 'packet').write_text(f'op = BOOTREPLY\ndomain_name_server (ip_mult): {{{dhcp}}}\nend (none):\n' if dhcp else 'op = BOOTREPLY\n')
+        (dns_root / 'sas').write_text('vpn1: #1, ESTABLISHED, IKEv2, x\n' if connected else '')
+        (dns_root / 'writes').write_text('')
+        (dns_root / 'slow').unlink(missing_ok=True)
+        if slow:
+            (dns_root / 'slow').touch()
+        result = subprocess.run(['/bin/bash', str(dns_worker), 'down'], capture_output=True, text=True, timeout=15)
+        assert result.returncode == 0 and result.stdout == 'ok down\n', result
+        return json.loads((dns_root / 'dns').read_text()), len((dns_root / 'writes').read_text())
+    full = ['192.0.2.53', '198.51.100.53']
+    check('斷線刪掉 DHCP 的 DNS 時補回並維持原順序', disconnect(['198.51.100.53'], before=full) == (full, 1))
+    check('charon 較晚才刪除 DNS 仍會補回', disconnect(['198.51.100.53'], before=full, slow=True) == (full, 1))
+    check('唯一的 DHCP DNS 被刪成空清單時補回', disconnect([], before=['192.0.2.53'], dhcp='192.0.2.53') == (['192.0.2.53'], 1))
+    check('補回時保留 IPv6 DNS', disconnect(['198.51.100.53', 'fe80::1%en0'], before=full + ['fe80::1%en0']) == (full + ['fe80::1%en0'], 1))
+    check('先前斷線留下的缺漏，再按一次斷線也會補回', disconnect(['198.51.100.53'], connected=False) == (full, 1))
+    check('路由器派發 0.0.0.0 時不會反覆寫入', disconnect(full, dhcp='0.0.0.0, 192.0.2.53, 0.0.0.0, 0.0.0.0, 198.51.100.53') == (full, 0))
+    check('DNS 完整時不寫入', disconnect(full, before=['192.0.2.53'] + full) == (full, 0))
+    check('手動指定 DNS 時不寫入', disconnect(['198.51.100.53'], before=full, setup=['198.51.100.53'])[1] == 0)
+    check('有不認得的 IPv4 DNS 時不寫入', disconnect(['203.0.113.9'], before=full)[1] == 0)
+    check('主要出口是其他 VPN 時不寫入', disconnect(['198.51.100.53'], before=full, interface='utun5')[1] == 0)
+    check('DHCP 沒有派發 DNS 時不寫入', disconnect([], before=['203.0.113.9'], dhcp='')[1] == 0)
+    check('DHCP 內容格式異常時不寫入', disconnect(['198.51.100.53'], before=full, dhcp='192.0.2.53, bad;value')[1] == 0)
+
     coordinator_worker = root / 'coordinator-worker'
     coordinator_calls = root / 'coordinator-calls'
     executable(coordinator_worker, f'''#!/bin/sh
