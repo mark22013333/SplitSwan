@@ -160,16 +160,7 @@ extension ExternalVPNSystem: CompanyVPNRuntime {
         guard let daemon = try daemonIdentity() else { return }
         let sas = try Self.command(Self.swanctl, ["--list-sas"])
         if sas.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
-        guard let expected = lease.daemon, daemon == expected else {
-            throw CompanyVPNError.recovery("daemon 身分已變更，未終止不明 SA")
-        }
-        let headers = sas.split(separator: "\n").filter { !$0.hasPrefix(" ") }
-        guard headers.count == 1, headers[0].hasPrefix("vpn\(lease.policy.slot): #") else {
-            throw CompanyVPNError.recovery("發現不屬於本次公司的 SA，未終止其他連線")
-        }
-        if let identity = lease.identity {
-            guard headers[0].hasPrefix("vpn\(lease.policy.slot): #\(identity.ikeID),") else { throw CompanyVPNError.recovery("公司 SA 編號已變更") }
-        }
+        try CompanyVPNText.validateStop(sas, lease: lease, daemon: daemon)
         _ = try Self.runCommand(Self.worker, ["dual-down", "\(lease.policy.slot)"], timeout: 8)
         try companyIdle()
     }

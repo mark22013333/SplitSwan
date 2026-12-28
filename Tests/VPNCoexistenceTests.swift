@@ -36,6 +36,7 @@ final class Runtime: CompanyVPNRuntime {
     var history: [ExternalVPNSession] = []
     var failAt: String?
     var stopFails = false
+    var listedSAs: String?
     var calls: [String] = []
     var lookupIPs: [ExternalIPv4] = []
     var observedIdentity = identity()
@@ -79,6 +80,7 @@ final class Runtime: CompanyVPNRuntime {
     func companyStop(_ lease: CompanyLease) throws {
         try event("stop")
         if stopFails { throw CompanyVPNError.recovery("fixture cannot stop") }
+        if let listedSAs { try CompanyVPNText.validateStop(listedSAs, lease: lease, daemon: "own-daemon") }
         if !stopLeavesRoutes { current.routes.removeAll { $0.interface == "utun8" } }
     }
     func companyNormalMode() throws { try event("normal") }
@@ -280,6 +282,28 @@ check("SA VIP 對應唯一公司 utun", (try? CompanyVPNText.identity(sas, polic
 check("VIP 找不到介面拒絕", rejects { try CompanyVPNText.identity(sas, policy: policy(), daemon: "own-daemon", interfaces: [:]) })
 check("VIP 對應多介面拒絕", rejects { try CompanyVPNText.identity(sas, policy: policy(), daemon: "own-daemon", interfaces: ["utun8": ["10.99.0.8"], "utun9": ["10.99.0.8"]]) })
 check("多個 IKE SA 拒絕", rejects { try CompanyVPNText.identity(sas + "\nvpn2: #3, CONNECTING, IKEv2, x", policy: policy(), daemon: "own-daemon", interfaces: ["utun8": ["10.99.0.8"]]) })
+let stopLease = CompanyLease(id: UUID(), policy: policy(), state: .releasing, identity: identity(), daemon: "own-daemon")
+let reauthenticated = sas.replacingOccurrences(of: "vpn1: #1,", with: "vpn1: #2,")
+check("原本的公司 SA 可停止", !rejects { try CompanyVPNText.validateStop(sas, lease: stopLease, daemon: "own-daemon") })
+check("重新認證換了 SA 編號仍可停止", !rejects { try CompanyVPNText.validateStop(reauthenticated, lease: stopLease, daemon: "own-daemon") })
+check("重新認證途中新舊 SA 並存仍可停止", !rejects { try CompanyVPNText.validateStop(sas + "\nvpn1: #2, CONNECTING, IKEv2, x", lease: stopLease, daemon: "own-daemon") })
+for (label, operation) in [("tick 自動收掉", { (engine: CompanyVPNEngine, value: ExternalVPNSession) in try engine.tick(value) }),
+                           ("手動斷線收掉", { (engine: CompanyVPNEngine, value: ExternalVPNSession) in try engine.down(value) })] {
+    let runtime = Runtime(); let engine = CompanyVPNEngine(runtime: runtime)
+    let connected = try! engine.up(session(), slot: 1, revision: revision)
+    let old = identity()
+    runtime.listedSAs = reauthenticated
+    runtime.observedIdentity = CompanyIdentity(daemon: old.daemon, ikeID: 2, childID: 3, vip: old.vip, interface: old.interface, peer: old.peer, local: old.local, selectors: old.selectors)
+    let stopped = try? operation(engine, connected)
+    check("重新認證後\(label)公司通道，外部分流維持啟用", stopped != nil && stopped?.company == nil && stopped?.phase == .active && runtime.routeRemoves == 0)
+    runtime.listedSAs = nil; runtime.observedIdentity = old
+    check("重新認證後\(label)，公司可再連線", (try? engine.up(runtime.saved!, slot: 1, revision: revision))?.company?.state == .active)
+}
+check("daemon 已換時拒絕停止", rejects { try CompanyVPNText.validateStop(sas, lease: stopLease, daemon: "other-daemon") })
+check("沒有 daemon 紀錄時拒絕停止", rejects { try CompanyVPNText.validateStop(sas, lease: CompanyLease(id: UUID(), policy: policy(), state: .releasing), daemon: "own-daemon") })
+check("只有其他閘道的 SA 時拒絕停止", rejects { try CompanyVPNText.validateStop(sas.replacingOccurrences(of: "vpn1: #", with: "vpn2: #"), lease: stopLease, daemon: "own-daemon") })
+check("混有其他閘道的 SA 時拒絕停止", rejects { try CompanyVPNText.validateStop(sas + "\nvpn2: #2, ESTABLISHED, IKEv2, x", lease: stopLease, daemon: "own-daemon") })
+check("無法辨識的 SA 輸出拒絕停止", rejects { try CompanyVPNText.validateStop("  corp: #2", lease: stopLease, daemon: "own-daemon") })
 check("無 plugins 證據拒絕", rejects { try CompanyVPNText.plugins("daemon running") })
 check("讀取實際 plugins 而非設定推測", try! CompanyVPNText.plugins(" uptime: 1\n loaded plugins: charon vici kernel-pfkey kernel-pfroute socket-default") == ["charon", "vici", "kernel-pfkey", "kernel-pfroute", "socket-default"])
 print("通過 \(pass)，失敗 \(fail)")
