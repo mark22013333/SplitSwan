@@ -311,6 +311,7 @@ chmod 700 ~/.config/splitswan/plugins/punch-reminder.1m.sh
 | 環境檢查顯示「尚未設定閘道或通道網段」 | 「設定」頁按「匯入設定檔…」 |
 | 三台閘道都連不上 | 先看「連線」頁顯示的失敗原因。原因不明時到「環境檢查」頁按「產生診斷報告」，把桌面上的報告檔傳給管理者；也可以展開「連線」頁下方的「連線紀錄」看卡在哪一步。最常見的是密碼或 PSK 打錯（顯示「帳號、密碼或預先共用金鑰（PSK）錯誤」，charon log 會出現 `AUTHENTICATION_FAILED`），或 FortiClient 還連著 |
 | 顯示「輔助程式沒有回應，已逾時中止」 | strongSwan 卡住了。App 會照常自動重試；一直出現時，把 Mac 重新開機，或產生診斷報告給管理者 |
+| 視窗卡住、游標一直轉圈 | 卡住 3 秒後 App 會自動記錄原因，20 秒仍沒恢復就自動重新開啟，VPN 通道不會因此中斷；正在連線或斷線時會等操作結束才重開。還沒儲存的設定要重新輸入（10 分鐘內只自動重開一次）。紀錄在 `~/Library/Logs/SplitSwan/hang-<時間>.txt`，回報問題時請附上 |
 | 沒有收到斷線通知 | 到「系統設定 → 通知 → SplitSwan」確認允許通知；「設定」頁的「VPN 中斷時通知」要打開 |
 | 連上後某台主機不通 | 見「某台主機連不上怎麼辦」 |
 | 顯示已連線，但所有公司主機都不通 | 可能是路由沒走 VPN（見「已知問題」第 3 點）：`route -n get <公司主機 IP>` 的 interface 是 `en0`，且 `sudo swanctl --list-sas` 的 CHILD_SA 收送 bytes 都是 0。新版系統元件連線時會自動偵測並重啟 strongSwan 再連一次；仍是如此時，按「斷線」再「連線」，或在設定頁「某台公司主機連不上？」按「只檢查」後按「重新連線」 |
@@ -420,6 +421,7 @@ swanctl ──vici──▶ charon（strongSwan daemon，root）──IKEv2─�
 | `Sources/main.swift` | 程式進入點、狀態列選單、視窗管理 |
 | `Sources/MainView.swift` | 主視窗五個分頁（SwiftUI） |
 | `Sources/VPNController.swift` | 呼叫輔助程式、定時更新連線狀態、自動重連、斷線通知判定 |
+| `Sources/HangWatchdog.swift` | 偵測畫面卡住：記錄堆疊、必要時重新開啟 App |
 | `Sources/DropNotifier.swift` | 發送 macOS 斷線／恢復通知 |
 | `Sources/GatewayHistory.swift` | 閘道連線紀錄與自動輪替排序 |
 | `Sources/DiagnosticReport.swift` | 診斷報告的組字與密碼遮蔽（純函式） |

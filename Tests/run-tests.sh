@@ -12,7 +12,7 @@ trap 'command rm -r "$OUT"' EXIT
 
 bash tools/build-zipfoundation.sh "$OUT/zip" || exit 1
 
-ALL_GROUPS="reconnect export security settings diagnostic hostcheck update about external-vpn external-failure-log coexistence root-lifetime root-backend external-ui plugins date-marks plugin-ui plugin-card packages package-ui background plugin-log plugin-log-flow plugin-diag settings-ui baseline hotkey plugin-vpn"
+ALL_GROUPS="reconnect export security settings diagnostic hostcheck update about external-vpn external-failure-log coexistence root-lifetime root-backend external-ui plugins date-marks plugin-ui plugin-card packages package-ui background plugin-log plugin-log-flow plugin-diag settings-ui baseline hotkey plugin-vpn hang"
 
 # 每組的測試檔與要一起編譯的原始檔（第一個是測試檔，會被複製成 main.swift）。
 # 新增 Sources 檔時，要加進用到它的每一組，否則該組會編譯失敗。
@@ -23,6 +23,8 @@ files() {
     external-vpn) echo Tests/ExternalVPNTests.swift $S/ExternalVPNLogic.swift $S/VPNCoexistenceLogic.swift ;;
     external-failure-log) echo Tests/ExternalFailureLogTests.swift $S/ExternalFailureLog.swift $S/ExternalVPNLogic.swift $S/VPNCoexistenceLogic.swift ;;
     coexistence) echo Tests/VPNCoexistenceTests.swift $S/ExternalVPNLogic.swift $S/VPNCoexistenceLogic.swift $S/ConfigStore.swift $S/CompanyPreset.swift $S/AppInfo.swift ;;
+    hang)       echo Tests/HangWatchdogTests.swift $S/HangWatchdog.swift $S/UpdateLogic.swift $S/AboutInfo.swift \
+                     $S/VPNController.swift $S/GatewayHistory.swift $S/DropNotifier.swift $S/ConfigStore.swift $S/CompanyPreset.swift $S/AppInfo.swift $S/LogStore.swift $S/ProcessRunner.swift $S/DiagnosticReport.swift ;;
     external-ui) echo Tests/ExternalVPNUITests.swift $S/ExternalVPNLogic.swift $S/VPNCoexistenceLogic.swift $S/ExternalVPNController.swift $S/ExternalFailureLog.swift $S/ExternalVPNView.swift $S/DesignSystem.swift $S/ProcessRunner.swift ;;
     reconnect)  echo Tests/ReconnectTests.swift $S/VPNController.swift $S/GatewayHistory.swift $S/DropNotifier.swift \
                      $S/ConfigStore.swift $S/CompanyPreset.swift $S/AppInfo.swift $S/LogStore.swift \
@@ -94,7 +96,7 @@ exec_group() {
 
 # 含時序判斷（逾時、排程、暫停）的組，要等其他組編譯、執行都結束後再單獨跑，
 # 否則和並行編譯搶 CPU 時，固定的等待時間會偶發不夠
-SERIAL_GROUPS="root-backend plugins plugin-ui plugin-vpn plugin-card packages package-ui background external-ui plugin-log-flow settings-ui"
+SERIAL_GROUPS="root-backend plugins plugin-ui plugin-vpn plugin-card packages package-ui background external-ui plugin-log-flow settings-ui hang"
 is_serial() { case " $SERIAL_GROUPS " in *" $1 "*) return 0 ;; esac; return 1; }
 
 if [ $# -gt 0 ]; then SELECTED="$*"; else SELECTED=$ALL_GROUPS; fi

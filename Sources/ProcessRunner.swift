@@ -36,6 +36,11 @@ enum ProcessRunner {
         var truncated: Bool { lock.lock(); defer { lock.unlock() }; return dropped }
     }
 
+    private static let activeLock = NSLock()
+    nonisolated(unsafe) private static var active = 0     // 由 activeLock 保護
+    /// 是否有 execute 還在執行（畫面卡住監看用來避開進行中的操作；可在任何執行緒呼叫）
+    static var isBusy: Bool { activeLock.withLock { active > 0 } }
+
     /// execute 的結果。output 是原始輸出（未修剪）；launchError 不為 nil 代表執行檔根本沒跑起來（此時 code 為 127）
     struct Outcome: Equatable {
         var code: Int32
@@ -56,8 +61,10 @@ enum ProcessRunner {
                         timeout: TimeInterval, termGrace: TimeInterval = 1, maxBytes: Int? = nil,
                         qos: DispatchQoS.QoSClass = .userInitiated, stderrLimit: Int? = nil,
                         input: Data? = nil) async -> Outcome {
-        await withCheckedContinuation { cont in
+        activeLock.withLock { active += 1 }
+        return await withCheckedContinuation { cont in
             DispatchQueue.global(qos: qos).async {
+                defer { activeLock.withLock { active -= 1 } }
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: exe)
                 p.arguments = args

@@ -251,8 +251,9 @@ struct SettingsTab: View {
         }
     }
     @State private var secretState = (psk: false, password: false)
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
-    @State private var preset: CompanyPreset? = CompanyPresetStore.load()
+    // 預設值在主視窗每次重畫都會重新計算，不可放同步查詢；實際值由 onAppear 的 loadDraft() 讀取
+    @State private var launchAtLogin = false
+    @State private var preset: CompanyPreset?
 
     @AppStorage(DropDetector.enabledKey) private var notifyDrop = true
     @State private var notifyDenied = false          // macOS 通知權限被拒絕
