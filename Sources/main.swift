@@ -62,7 +62,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self?.windowModel.tab = .externalVPN
     })
 
+    private let hangWatchdog = HangWatchdog(actions: .live())
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        hangWatchdog.start()
         vpn.companyAdmission = {
             ExternalVPNController.shared.companyPolicyAllowsConnection ? nil : "自動分流尚未允許公司連線；需使用新版系統元件、沿用 VPN DNS 並等分流啟用"
         }

@@ -50,6 +50,8 @@ SplitSwan.app ──sudo -n──▶ /usr/local/libexec/splitswan-helper (root) 
 - **設定寫入不需 root**：`ConfigStore` 直接寫 Homebrew 目錄下的 `/opt/homebrew/etc/swanctl/swanctl.conf`、`conf.d/secrets.conf`（PSK 與 EAP 帳密，600，暫存檔再替換）與 `/opt/homebrew/etc/strongswan.d/splitswan.conf`（charon 重送參數），存檔後呼叫 helper `reload`。IKE/ESP 加密參數在 `ConfigStore.renderConf`。表單值另存 UserDefaults（`VPNSettings`）。
 - **設定來源優先序**：UserDefaults → 解析現有 swanctl.conf → `~/.config/splitswan/company.env`（`CompanyPreset`）→ 環境變數 `SPLITSWAN_*`。公司位址不進 repo（`company.env`、`secrets.conf` 已 gitignore，只放 `config/*.example`）。
 - **`ConfigExport`**：`.splitswan` 加密設定檔（AES-256-GCM＋PBKDF2-SHA256 600,000 次），只含閘道、網段、PSK，不含個人帳密。
+- **畫面卡住監看**（`HangWatchdog.swift`，測試組 `hang`）：背景佇列每秒確認主執行緒有沒有回應，3 秒沒回應就用 `/usr/bin/sample` 把堆疊寫到 `~/Library/Logs/SplitSwan/hang-<時間>.txt`（600，留 5 份），20 秒仍沒恢復就 `_exit` 並重新開啟 App（10 分鐘內最多一次，冷卻到期仍卡住會再試；`ProcessRunner.isBusy` 時延後，因為結束 App 會中止進行中的 root 操作；帶啟動參數時不重開；不走 `applicationShouldTerminate`，所以不會復原分流，通道與路由留給新程序接手）。心跳用 `CFRunLoopPerformBlock` 的 common modes，不可改成 `DispatchQueue.main`：從主佇列開出的 `runModal` 期間主佇列不執行，會誤判。動作都在背景執行，只能寫 `AppLogFile`，不可碰 `LogStore`。起因是 2026-12-29 切到「自動分流」頁時主執行緒停頓 22 與 44 秒，系統沒有留下堆疊、離線重播也沒重現，原因未查明；下次發生時先看這份紀錄。
+- **SwiftUI `@State` 預設值不可放同步查詢**：分頁的 struct 在 `MainView` 每次重畫都會重建，預設值運算式跟著重算（`SettingsTab` 曾因此每次重畫都在主執行緒呼叫 `SMAppService.status`，約 30 ms）。實際值在 `onAppear` 讀取。
 - **F2 斷線通知**：`VPNController.swift` 的 `DropDetector`（純邏輯）在每次 `refresh` 判定「想連線但沒連上 ≥ 30 秒」；沒網路或 `helperMissing` 時暫停計時，睡眠喚醒時重新計時。實際發送在 `DropNotifier.swift`（`UNUserNotificationCenter`，第一次要發時才請求權限）。
 - **F4 閘道排序**：`GatewayHistory.swift` 存每台最近 10 筆 `up N` 結果（UserDefaults JSON），`order` 決定自動輪替順序（冷卻 10 分鐘排最後 → 上次成功 → 成功率／平均耗時 → 無紀錄 → 從未成功）。只有 helper 輸出 `fail vpnN` 才記失敗；連上不到 60 秒被踢、卡在連線中 30 秒會補記失敗。
 - **一鍵主機檢查**：設定頁「某台公司主機連不上？」由 `HostCheckPanel.swift`（UI 流程）、`HostCheck.swift`（輸入解析、網段涵蓋、結果文字的純函式，有 `Tests/HostCheckTests.swift`）、`HostCheckRunner.swift`（`dscacheutil`／`route -n get`／`nc -z`，不需 root）組成。兩顆按鈕：「檢查並加入」（預設、Enter）不經確認畫面，把不在網段內的 IP（`HostCheck.proposal`）直接以 /32 加入，結果最上方列「已加入」、公網位址顯示橘色警告；「只檢查」不改設定，有 IP 不在網段內時在結果提供「加入並重新連線」；結果頁的「再檢查一次」一律只檢查。加入時走 `SettingsTab.persist()` 存檔，再呼叫 `VPNController.reconnect(reason:)`（先 helper `reload` 再斷線重連）。表單有未儲存修改時一律擋下（`SettingsTab.isDirty`）。
@@ -103,5 +105,5 @@ SplitSwan.app ──sudo -n──▶ /usr/local/libexec/splitswan-helper (root) 
 - 用 AppleScript（System Events）自動點按鈕時，SwiftUI 按鈕沒有可讀的標籤（name 為 missing value），要用 `position`／`size` 辨認，點之前先截圖確認是哪一顆。
 - **通知只在 App 位於 Applications 資料夾時有效**（ad-hoc 簽章也可以）；從 `build/` 或 `/tmp` 執行會直接回 `Notifications are not allowed`。測通知要用 `build.sh --install`。
 - `build.sh --install` 會結束執行中的 App，但 charon 的通道不會斷；新 App 啟動後依 `WantConnected` 決定要不要自動連線。
-- `Tests/run-tests.sh` 共 28 組（清單在腳本的 `ALL_GROUPS`），含時序判斷的組最後依序執行，完整跑一次約 2 分半；有其他程序同時改 Sources 時會出現「input file was modified during the build」，那不是測試失敗，重跑即可。
+- `Tests/run-tests.sh` 共 29 組（清單在腳本的 `ALL_GROUPS`），含時序判斷的組最後依序執行，完整跑一次約 2 分半；有其他程序同時改 Sources 時會出現「input file was modified during the build」，那不是測試失敗，重跑即可。
 - 狀態列的 `gitstatusd` 會在 `.git/` 留下 0 byte 的殘留 `index.lock`，git 寫入失敗時先用 stat 連續取樣確認 mtime 不動、已是過去式，再清除。
