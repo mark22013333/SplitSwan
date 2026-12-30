@@ -364,6 +364,27 @@ struct RepairWindow {
     }
 }
 
+/// 定時查詢狀態的節奏。查一次要經 sudo 啟動十多個程序，是 App 耗電的主要來源，所以通道穩定時放慢：
+/// 狀態變化由 CharonLogWatcher 即時通知，定時查詢只當保險（charon 當掉不會留下任何一行）
+enum StatusPoll {
+    static let watchedInterval: TimeInterval = 60
+    /// 紀錄檔監看不到時，通道失聯最多晚這麼久才發現
+    static let unwatchedInterval: TimeInterval = 10
+    /// SA 事件後照原節奏查一陣子：「deleting IKE_SA」寫出時 SA 可能還沒消失
+    static let settleAfterEvent: TimeInterval = 15
+    /// 路徑變更後的 IP 比對（checkLocalIPChanged）要用新鮮的 SA 本機位址
+    static let settleAfterPathChange: TimeInterval = 60
+
+    static func due(state: VPNState, wantConnected: Bool, sinceLast: TimeInterval,
+                    settling: Bool, watching: Bool) -> Bool {
+        let stable = state.isConnected || (state == .disconnected && !wantConnected)
+        // 扣 1 秒：Timer 有誤差，剛好差一點時不要再多等一輪
+        // sinceLast 為負表示系統時間被往回調，當成到期
+        let interval = (watching ? watchedInterval : unwatchedInterval) - 1
+        return !stable || settling || !(0..<interval).contains(sinceLast)
+    }
+}
+
 /// F2 非預期斷線通知的判定（docs/SPEC-1.3.md §4），純邏輯，不碰系統狀態，方便單獨測試。
 /// 每次狀態更新餵一次，回傳這次要不要發通知
 struct DropDetector {
@@ -490,6 +511,9 @@ final class VPNController: ObservableObject {
     // 網路監聽
     private let pathMonitor = NWPathMonitor()
     private var networkUp = true
+    private var lastStatusAt = Date.distantPast
+    private var settleUntil = Date.distantPast
+    private lazy var charonLog = CharonLogWatcher(path: ConfigStore.charonLogPath) { [weak self] in self?.handleSAEvent() }
     private var pathDebounce: Task<Void, Never>?
 
     var companyAdmission: () -> String? = { nil }
@@ -508,8 +532,10 @@ final class VPNController: ObservableObject {
         // 輔助程式可能剛更新：讓 charon 重新讀取重送參數（舊版輔助程式不認得這個子命令，失敗無妨）
         Task { _ = await Self.runHelper(["reload-settings"]) }
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in self?.poll() }
         }
+        timer?.tolerance = 0.5   // 讓系統合併喚醒
+        charonLog.start()
         // F3：App 執行中每小時控制一次 charon log 大小（規格 §5.3）
         logTrimTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
             Task { await VPNController.trimCharonLog() }
@@ -607,15 +633,36 @@ final class VPNController: ObservableObject {
 
     // MARK: 狀態輪詢
 
+    private func poll() {
+        charonLog.start()
+        guard StatusPoll.due(state: state, wantConnected: wantConnected,
+                             sinceLast: Date().timeIntervalSince(lastStatusAt),
+                             settling: Date() < settleUntil, watching: charonLog.isLive()) else { return }
+        refresh()
+    }
+
+    private func settle(for seconds: TimeInterval) {
+        settleUntil = max(settleUntil, Date().addingTimeInterval(seconds))
+    }
+
+    private func handleSAEvent() {
+        settle(for: StatusPoll.settleAfterEvent)
+        // 查詢進行中的事件不能掉：記成過期，下一輪計時器會再查
+        lastStatusAt = .distantPast
+        refresh()
+    }
+
     func refresh() {
         guard !refreshing, Date() >= statusPausedUntil else { return }
         refreshing = true
+        lastStatusAt = Date()
         Task {
             defer { refreshing = false }
             let (code, out) = await Self.runHelper(["status"])
             if HelperRun.isTimeout(code: code, output: out) {
                 // charon 卡住時 status 會逾時：保留上一次的狀態，不當成「輔助程式未安裝」，也不觸發重連判斷
                 statusTimeouts += 1
+                lastStatusAt = .distantPast   // 不等保底間隔，重試節奏交給 statusPausedUntil
                 let pause = HelperRun.statusPause(afterTimeouts: statusTimeouts)
                 statusPausedUntil = Date().addingTimeInterval(pause)
                 if statusTimeouts == 1 { note("讀取連線狀態逾時（charon 可能沒有回應）") }
@@ -735,6 +782,7 @@ final class VPNController: ObservableObject {
         let wasUp = networkUp
         networkUp = satisfied
         guard wantConnected else { return }
+        settle(for: StatusPoll.settleAfterPathChange)
         if !satisfied {
             cancelRetry()
             retryNote = ConnectEnd.noNetworkMessage
