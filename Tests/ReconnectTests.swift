@@ -532,4 +532,17 @@ check("設定基準通知：點擊取回外掛識別", DropNotifier.pluginSettin
 check("設定基準通知：VPN 通知與一般外掛通知不開設定", DropNotifier.pluginSettingsID(["kind": "vpn", "settings": "x"]) == nil
       && DropNotifier.pluginSettingsID(["kind": "plugin", "href": "https://example.com"]) == nil
       && DropNotifier.pluginHref(["kind": "plugin", "settings": "x"]) == nil)
+
+// 狀態查詢節奏：通道穩定才放慢
+let up = VPNState.connected("vpn1", "10.0.0.2")
+func due(_ s: VPNState, want: Bool = true, after: TimeInterval, path: TimeInterval = 3600) -> Bool {
+    StatusPoll.due(state: s, wantConnected: want, sinceLast: after, sincePathChange: path)
+}
+check("已連線：3、6 秒不查", !due(up, after: 3) && !due(up, after: 6))
+check("已連線：第三輪要查（容許計時器誤差）", due(up, after: 9.2))
+check("不想連且未連線：放慢", !due(.disconnected, want: false, after: 3))
+check("想連但未連線：3 秒查", due(.disconnected, after: 3))
+check("連線中：3 秒查", due(.connecting("vpn1"), after: 3))
+check("輔助程式未安裝：3 秒查", due(.helperMissing, after: 3))
+check("網路剛變動 60 秒內：已連線也 3 秒查", due(up, after: 3, path: 59) && !due(up, after: 3, path: 60))
 print("\n通過 \(pass)，失敗 \(fail)")

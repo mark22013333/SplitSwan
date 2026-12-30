@@ -364,6 +364,22 @@ struct RepairWindow {
     }
 }
 
+/// 定時查詢狀態的節奏。查一次要經 sudo 啟動十多個程序，是 App 耗電的主要來源，所以通道穩定時放慢。
+/// 代價是通道失聯最多晚 10 秒才發現。不能改用 `helper log` 的串流觸發：swanctl 接管線時整批緩衝
+enum StatusPoll {
+    static let idleInterval: TimeInterval = 10
+
+    /// 網路剛變動時照原節奏：路徑變更後的 IP 比對（checkLocalIPChanged）要用新鮮的 SA 本機位址
+    static let settleAfterPathChange: TimeInterval = 60
+
+    static func due(state: VPNState, wantConnected: Bool, sinceLast: TimeInterval,
+                    sincePathChange: TimeInterval) -> Bool {
+        let stable = state.isConnected || (state == .disconnected && !wantConnected)
+        // 扣 1 秒：Timer 有誤差，剛好差一點時不要再多等一輪
+        return !stable || sincePathChange < settleAfterPathChange || sinceLast >= idleInterval - 1
+    }
+}
+
 /// F2 非預期斷線通知的判定（docs/SPEC-1.3.md §4），純邏輯，不碰系統狀態，方便單獨測試。
 /// 每次狀態更新餵一次，回傳這次要不要發通知
 struct DropDetector {
@@ -490,6 +506,8 @@ final class VPNController: ObservableObject {
     // 網路監聽
     private let pathMonitor = NWPathMonitor()
     private var networkUp = true
+    private var lastStatusAt = Date.distantPast
+    private var lastPathChange = Date.distantPast
     private var pathDebounce: Task<Void, Never>?
 
     var companyAdmission: () -> String? = { nil }
@@ -508,7 +526,7 @@ final class VPNController: ObservableObject {
         // 輔助程式可能剛更新：讓 charon 重新讀取重送參數（舊版輔助程式不認得這個子命令，失敗無妨）
         Task { _ = await Self.runHelper(["reload-settings"]) }
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in self?.poll() }
         }
         // F3：App 執行中每小時控制一次 charon log 大小（規格 §5.3）
         logTrimTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
@@ -607,9 +625,17 @@ final class VPNController: ObservableObject {
 
     // MARK: 狀態輪詢
 
+    private func poll() {
+        guard StatusPoll.due(state: state, wantConnected: wantConnected,
+                             sinceLast: Date().timeIntervalSince(lastStatusAt),
+                             sincePathChange: Date().timeIntervalSince(lastPathChange)) else { return }
+        refresh()
+    }
+
     func refresh() {
         guard !refreshing, Date() >= statusPausedUntil else { return }
         refreshing = true
+        lastStatusAt = Date()
         Task {
             defer { refreshing = false }
             let (code, out) = await Self.runHelper(["status"])
@@ -732,6 +758,7 @@ final class VPNController: ObservableObject {
     }
 
     private func handlePath(satisfied: Bool) {
+        lastPathChange = Date()
         let wasUp = networkUp
         networkUp = satisfied
         guard wantConnected else { return }
