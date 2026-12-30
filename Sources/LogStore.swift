@@ -75,25 +75,6 @@ enum AppLogFile {
     }
 }
 
-/// strongSwan log 串流中斷後的重接間隔（A3）：5、10、20、40 秒，之後固定 60 秒；
-/// 串流撐過 stableAfter 秒才算成功，下次中斷從 5 秒重新開始。
-/// 不用「有沒有收到輸出」判斷成功：sudo 失敗也會印一行錯誤
-struct StreamBackoff: Equatable {
-    static let base: TimeInterval = 5
-    static let cap: TimeInterval = 60
-    static let stableAfter: TimeInterval = 30
-
-    private(set) var failures = 0
-
-    /// 串流結束時呼叫，回傳要等幾秒再重接
-    mutating func next(ranFor seconds: TimeInterval) -> TimeInterval {
-        if seconds >= Self.stableAfter { failures = 0 }
-        let wait = min(Self.base * pow(2, Double(failures)), Self.cap)
-        failures = min(failures + 1, 16)
-        return wait
-    }
-}
-
 @MainActor
 final class LogStore: ObservableObject {
     static let shared = LogStore()
@@ -106,13 +87,10 @@ final class LogStore: ObservableObject {
     }
 
     @Published private(set) var lines: [Line] = []
-    @Published private(set) var streaming = false
+    /// 讀得到 charon 紀錄檔
+    @Published private(set) var following = false
     private var nextID = 0
-    private var process: Process?
-    private var buffer = Data()
     private let maxLines = 1000
-    private var backoff = StreamBackoff()
-    private var streamStarted = Date()
     /// 寫檔在背景依序進行，不卡主執行緒
     private let fileQueue = DispatchQueue(label: "splitswan.applog")
     private var fileErrorLogged = false
@@ -139,66 +117,32 @@ final class LogStore: ObservableObject {
 
     func clear() { lines.removeAll() }
 
-    /// App 結束時停止串流，避免 swanctl --log 留在背景
-    func stop() {
-        guard let p = process else { return }
-        p.terminationHandler = nil
-        (p.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
-        p.terminate()
-        process = nil
-        streaming = false
-    }
-
     var allText: String {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         return lines.map { "\(f.string(from: $0.time)) \($0.fromApp ? "[App] " : "")\($0.text)" }.joined(separator: "\n")
     }
 
-    /// 開始讀取 strongSwan 的即時 log（輔助程式 `log` 子命令）。中斷就依 StreamBackoff 退避後重接
-    /// （輔助程式沒裝好時不會每 5 秒就叫一次 sudo）
-    func startStreaming() {
-        guard process == nil else { return }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        p.arguments = ["-n", helperPath, "log"]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
-            let data = h.availableData
-            guard !data.isEmpty else { return }
-            Task { @MainActor in self?.consume(data) }
-        }
-        p.terminationHandler = { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                pipe.fileHandleForReading.readabilityHandler = nil
-                self.process = nil
-                self.streaming = false
-                let wait = self.backoff.next(ranFor: Date().timeIntervalSince(self.streamStarted))
-                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
-                self.startStreaming()
-            }
-        }
-        do {
-            try p.run()
-            process = p
-            streaming = true
-            streamStarted = Date()
-        } catch {
-            app("無法讀取 strongSwan log：\(error.localizedDescription)")
-        }
+    func setFollowing(_ on: Bool) {
+        if following != on { following = on }
     }
 
-    private func consume(_ data: Data) {
-        buffer.append(data)
-        while let nl = buffer.firstIndex(of: 0x0A) {
-            let lineData = buffer[buffer.startIndex..<nl]
-            buffer.removeSubrange(buffer.startIndex...nl)
-            let text = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespaces)
-            if !text.isEmpty { append(text, fromApp: false) }
+    /// charon 紀錄檔的新行。行首的日期時間拿掉，畫面自己有時間欄
+    func strongSwan(_ texts: [String]) {
+        let new = texts.suffix(maxLines).compactMap { Self.withoutTimestamp($0) }
+        guard !new.isEmpty else { return }
+        var all = lines
+        for text in new {
+            all.append(Line(id: nextID, time: Date(), text: text, fromApp: false))
+            nextID += 1
         }
+        lines = Array(all.suffix(maxLines))
+    }
+
+    nonisolated static func withoutTimestamp(_ line: String) -> String? {
+        let text = line.replacingOccurrences(of: #"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d "#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        return text.isEmpty ? nil : text
     }
 
     private func append(_ text: String, fromApp: Bool) {
@@ -209,7 +153,7 @@ final class LogStore: ObservableObject {
 }
 
 /// 監看 charon 的 filelog，有新行就通知。檔案是 644，不需 root；charon 每行都 flush（flush_line = yes）。
-/// `helper log` 的串流不能取代它：swanctl 接管線時整批緩衝
+/// App 內的連線紀錄也讀這個檔；`helper log` 串流（swanctl 接管線時整批緩衝）已不使用
 @MainActor
 final class CharonLogWatcher {
     private let path: String
@@ -218,7 +162,10 @@ final class CharonLogWatcher {
     private var handle: FileHandle?
     private var offset: UInt64 = 0
     private var lastWrite = Date.distantPast
-    /// 超過這麼久沒寫入就不算監看中：charon 當掉、或換成不寫這個檔的設定（雙 VPN 模式沒有 filelog）。
+    /// 新寫入的完整行（連線紀錄畫面用）
+    var onLines: (([String]) -> Void)?
+    var isOpen: Bool { source != nil }
+    /// 超過這麼久沒寫入就不算監看中：charon 當掉、或換成不寫這個檔的設定（舊版系統元件的雙 VPN 模式沒有 filelog）。
     /// 通道閒置時 DPD 每 10 秒寫一次；有流量時不送 DPD，可能安靜，這時退回短間隔查詢
     nonisolated static let quietLimit: TimeInterval = 30
     private static let maxRead: UInt64 = 64 * 1024
@@ -276,6 +223,12 @@ final class CharonLogWatcher {
         lastWrite = Date()
         // logtrim 就地截斷，或一次多到讀不完：不解析內容，直接當成有變動
         if end < offset || end - offset > Self.maxRead {
+            // 一次太多時只顯示最後一段；截斷則不重讀舊內容
+            if end > offset, (try? handle.seek(toOffset: end - Self.maxRead)) != nil,
+               let tail = try? handle.read(upToCount: Int(Self.maxRead)),
+               let first = tail.firstIndex(of: 0x0A), let last = tail.lastIndex(of: 0x0A), first < last {
+                emit(tail[tail.index(after: first)...last])
+            }
             offset = end
             onSAChange()
             return
@@ -284,6 +237,11 @@ final class CharonLogWatcher {
               let data = try? handle.read(upToCount: Int(end - offset)),
               let lastNewline = data.lastIndex(of: 0x0A) else { return }   // 還沒寫完一整行，下次一起讀
         offset += UInt64(data.distance(from: data.startIndex, to: lastNewline) + 1)
+        emit(data[...lastNewline])
         if Self.signalsChange(String(decoding: data[...lastNewline], as: UTF8.self)) { onSAChange() }
+    }
+
+    private func emit(_ data: Data) {
+        onLines?(data.split(separator: 0x0A).map { String(decoding: $0, as: UTF8.self) })
     }
 }

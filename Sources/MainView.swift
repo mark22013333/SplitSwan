@@ -585,8 +585,8 @@ struct LogPanel: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                if !store.streaming {
-                    StatusBadge(text: "未連到 strongSwan", tone: .warning)
+                if !store.following {
+                    StatusBadge(text: "讀不到 strongSwan 紀錄", tone: .warning)
                 }
                 Spacer(minLength: 4)
                 if expanded {

@@ -517,12 +517,9 @@ check("檔案是 symlink → 拒絕，也不會建立目標檔", (try? AppLogFil
       && !FileManager.default.fileExists(atPath: base + "/elsewhere.txt"))
 check("預設路徑在 ~/Library/Logs/<App>/app.log", AppLogFile.defaultURL.path.hasSuffix("/Library/Logs/\(AppInfo.name)/app.log"))
 
-// MARK: A3 log 串流重接退避
-var sb = StreamBackoff()
-check("連續失敗：5→10→20→40→60→60", [1, 1, 1, 1, 1, 1].map { sb.next(ranFor: $0) } == [5, 10, 20, 40, 60, 60])
-check("串流撐過 30 秒算成功：下次從 5 秒開始", sb.next(ranFor: 31) == 5 && sb.next(ranFor: 2) == 10)
-var sb2 = StreamBackoff()
-check("一直失敗也不會超過上限", (0..<100).map { _ in sb2.next(ranFor: 0) }.allSatisfy { $0 <= StreamBackoff.cap })
+// 連線紀錄畫面：行首時間拿掉
+check("去掉行首日期時間", LogStore.withoutTimestamp("2026-01-02 03:04:05 12[NET] <vpn1|1> ok") == "12[NET] <vpn1|1> ok")
+check("沒有時間的行原樣保留、空行丟掉", LogStore.withoutTimestamp("  plain") == "plain" && LogStore.withoutTimestamp("2026-01-02 03:04:05 ") == nil)
 check("busy 保留重試意圖", CompanyAdmissionFailure.parse("admission busy 稍後重試")?.retryable == true)
 check("需重新準備是不可重試拒絕", CompanyAdmissionFailure.parse("admission requiresReprepare 需要重新準備")?.retryable == false)
 check("接納拒絕含明確原因", CompanyAdmissionFailure.parse("admission requiresReprepare 需要重新準備")?.code == "requiresReprepare")
@@ -543,6 +540,8 @@ check("已連線且有監看：滿 60 秒保底查一次（容許計時器誤差
 check("已連線但監看不到：約 10 秒查一次", !due(up, after: 6, watching: false) && due(up, after: 9.2, watching: false))
 check("事件或網路變動後的安定期：3 秒查", due(up, after: 3, settling: true))
 check("不想連且未連線：放慢", !due(.disconnected, want: false, after: 3))
+check("不想連且未連線、紀錄安靜：仍是 60 秒", !due(.disconnected, want: false, after: 30, watching: false)
+      && due(.disconnected, want: false, after: 59.2, watching: false))
 check("想連但未連線：3 秒查", due(.disconnected, after: 3))
 check("連線中：3 秒查", due(.connecting("vpn1"), after: 3))
 check("輔助程式未安裝：3 秒查", due(.helperMissing, after: 3))
@@ -566,6 +565,8 @@ do {
     let file = dir.appendingPathComponent("charon.log")
     var changes = 0
     let w = CharonLogWatcher(path: file.path) { changes += 1 }
+    var seen: [String] = []
+    w.onLines = { seen += $0 }
     // 等條件成立（最多 3 秒）；不預期有變化時固定等一小段
     func pump(until done: (() -> Bool)? = nil) async {
         for _ in 0..<150 {
@@ -593,6 +594,11 @@ do {
     check("監看：半行先不處理", changes == 0)
     await append("_SA vpn1[1]\n", until: { changes == 1 })
     check("監看：整行寫完就觸發", changes == 1)
+    check("監看：新寫入的整行交給紀錄畫面，不含開檔前的舊行", seen == ["13[IKE] sending DPD request", "10[IKE] deleting IKE_SA vpn1[1]"])
+    seen = []
+    await append(String(repeating: "07[NET] filler line\n", count: 5000) + "14[NET] last line\n", until: { seen.last == "14[NET] last line" })
+    check("監看：一次超過 64 KB 只交出最後一段的整行", seen.count > 100 && seen.count < 5000 && seen.first == "07[NET] filler line")
+    changes = 1
     let t = FileHandle(forWritingAtPath: file.path)!
     try! t.truncate(atOffset: 0); try! t.close(); await pump(until: { changes >= 2 })
     check("監看：就地截斷當成有變動，之後照常讀", changes >= 2)

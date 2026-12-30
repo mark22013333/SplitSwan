@@ -22,7 +22,8 @@ mk() {  # 情境名 → 產生指向 $RUN/<名>/logdir 的 helper 副本，印�
   local d="$RUN/$1"; mkdir -p "$d"
   sed -e "s#^LOGDIR=/var/log/splitswan#LOGDIR=$d/logdir#" \
       -e 's/chown root:wheel "\$LOGDIR" && //' -e 's/chown root:wheel "\$LOGFILE" && //' \
-      -e 's/install -d -o root -g wheel -m 755/install -d -m 755/' -e '/root worker required/d' "$SRC" >"$d/helper"
+      -e 's/install -d -o root -g wheel -m 755/install -d -m 755/' -e '/root worker required/d' \
+      -e 's/^LOG_MAX=.*/LOG_MAX=$((2 * 1024 * 1024))/' -e 's/^LOG_KEEP=.*/LOG_KEEP=$((1024 * 1024))/' "$SRC" >"$d/helper"
   # 正對照：確認路徑真的換掉了，否則會動到系統的 /var/log
   grep -q "^LOGDIR=$d/logdir\$" "$d/helper" || { echo "副本路徑替換失敗"; exit 1; }
   # 正對照：root 檢查與 chown 都拿掉了（沒拿掉時一般使用者會在檢查處就失敗，測不到 logtrim 本身）
@@ -66,6 +67,27 @@ for kb in 500 1500; do
   bash "$d/helper" logtrim >/dev/null
   [ "$m1" = "$(md5 -q "$F")" ]; check "${kb} KB 內容不變" $?
 done
+
+# 3b. 天數保留：最舊一行超過 8 天才重寫，重寫後只留 7 天內
+stamp() { date -v-"$1" '+%Y-%m-%d %H:%M:%S'; }
+d=$(mk age); mkdir -p "$d/logdir"; F="$d/logdir/charon.log"
+{ echo "$(stamp 10d) OLD-10"; echo "  continuation-old"; echo "$(stamp 9d) OLD-9"
+  echo "$(stamp 6d) KEEP-6"; echo "  continuation-new"; echo "$(stamp 1H) KEEP-now"; } >"$F"
+ino1=$(stat -f %i "$F")
+bash "$d/helper" logtrim >/dev/null; rc=$?
+got=$(sed -E 's/^[0-9-]+ [0-9:]+ //' "$F" | tr '\n' '|')
+[ "$rc" = 0 ] && [ "$got" = "KEEP-6|  continuation-new|KEEP-now|" ]; check "超過 7 天的行與其續行移除（${got}）" $?
+[ "$ino1" = "$(stat -f %i "$F")" ]; check "天數截斷 inode 不變" $?
+d=$(mk fresh); mkdir -p "$d/logdir"; F="$d/logdir/charon.log"
+{ echo "$(stamp 180H) A"; echo "$(stamp 1H) B"; } >"$F"; m1=$(md5 -q "$F")
+bash "$d/helper" logtrim >/dev/null
+[ "$m1" = "$(md5 -q "$F")" ]; check "最舊 7.5 天：未達 8 天不重寫" $?
+d=$(mk allold); mkdir -p "$d/logdir"; F="$d/logdir/charon.log"
+{ echo "$(stamp 30d) A"; echo "$(stamp 20d) B"; } >"$F"
+bash "$d/helper" logtrim >/dev/null; rc=$?
+[ "$rc" = 0 ] && [ ! -s "$F" ]; check "全部過期 → 清空" $?
+grep -qE '^LOG_DAYS=7 ' "$SRC" && grep -qF 'LOG_MAX=$((50 * 1024 * 1024))' "$SRC" && grep -qF 'LOG_KEEP=$((40 * 1024 * 1024))' "$SRC"
+check "正式值：7 天、上限 50 MB、超過時保留 40 MB" $?
 
 # 4. log 檔是 symlink → 拒絕，目標不受影響
 d=$(mk symfile); mkdir -p "$d/logdir"; T="$d/target.txt"

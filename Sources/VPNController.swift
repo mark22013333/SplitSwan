@@ -377,10 +377,12 @@ enum StatusPoll {
 
     static func due(state: VPNState, wantConnected: Bool, sinceLast: TimeInterval,
                     settling: Bool, watching: Bool) -> Bool {
-        let stable = state.isConnected || (state == .disconnected && !wantConnected)
+        let idle = state == .disconnected && !wantConnected
+        let stable = state.isConnected || idle
         // 扣 1 秒：Timer 有誤差，剛好差一點時不要再多等一輪
         // sinceLast 為負表示系統時間被往回調，當成到期
-        let interval = (watching ? watchedInterval : unwatchedInterval) - 1
+        // 不想連又沒連上時紀錄本來就安靜，不必因此查得勤
+        let interval = (watching || idle ? watchedInterval : unwatchedInterval) - 1
         return !stable || settling || !(0..<interval).contains(sinceLast)
     }
 }
@@ -526,7 +528,11 @@ final class VPNController: ObservableObject {
     private var lastStatusAt = Date.distantPast
     private var settleUntil = Date.distantPast
     private var networkSignature = NetworkSignature()
-    private lazy var charonLog = CharonLogWatcher(path: ConfigStore.charonLogPath) { [weak self] in self?.handleSAEvent() }
+    private lazy var charonLog: CharonLogWatcher = {
+        let watcher = CharonLogWatcher(path: ConfigStore.charonLogPath) { [weak self] in self?.handleSAEvent() }
+        watcher.onLines = { LogStore.shared.strongSwan($0) }
+        return watcher
+    }()
     private var pathDebounce: Task<Void, Never>?
 
     var companyAdmission: () -> String? = { nil }
@@ -549,6 +555,7 @@ final class VPNController: ObservableObject {
         }
         timer?.tolerance = 0.5   // 讓系統合併喚醒
         charonLog.start()
+        LogStore.shared.setFollowing(charonLog.isOpen)
         // F3：App 執行中每小時控制一次 charon log 大小（規格 §5.3）
         logTrimTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
             Task { await VPNController.trimCharonLog() }
@@ -648,6 +655,7 @@ final class VPNController: ObservableObject {
 
     private func poll() {
         charonLog.start()
+        LogStore.shared.setFollowing(charonLog.isOpen)
         guard StatusPoll.due(state: state, wantConnected: wantConnected,
                              sinceLast: Date().timeIntervalSince(lastStatusAt),
                              settling: Date() < settleUntil, watching: charonLog.isLive()) else { return }
