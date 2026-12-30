@@ -385,6 +385,18 @@ enum StatusPoll {
     }
 }
 
+/// NWPathMonitor 在內容沒變時也會每隔幾秒回呼（實測 60 秒 6 次），不能每次回呼都當成換網路
+struct NetworkSignature {
+    private var last: [String]?
+
+    /// addresses：主要介面的 IPv4，沒有網路時傳空陣列。跟上次不同才回傳 true
+    mutating func changed(to addresses: [String]) -> Bool {
+        let new = addresses.sorted()
+        defer { last = new }
+        return new != last
+    }
+}
+
 /// F2 非預期斷線通知的判定（docs/SPEC-1.3.md §4），純邏輯，不碰系統狀態，方便單獨測試。
 /// 每次狀態更新餵一次，回傳這次要不要發通知
 struct DropDetector {
@@ -513,6 +525,7 @@ final class VPNController: ObservableObject {
     private var networkUp = true
     private var lastStatusAt = Date.distantPast
     private var settleUntil = Date.distantPast
+    private var networkSignature = NetworkSignature()
     private lazy var charonLog = CharonLogWatcher(path: ConfigStore.charonLogPath) { [weak self] in self?.handleSAEvent() }
     private var pathDebounce: Task<Void, Never>?
 
@@ -782,7 +795,9 @@ final class VPNController: ObservableObject {
         let wasUp = networkUp
         networkUp = satisfied
         guard wantConnected else { return }
-        settle(for: StatusPoll.settleAfterPathChange)
+        if networkSignature.changed(to: satisfied ? Self.primaryIPv4s() : []) {
+            settle(for: StatusPoll.settleAfterPathChange)
+        }
         if !satisfied {
             cancelRetry()
             retryNote = ConnectEnd.noNetworkMessage
