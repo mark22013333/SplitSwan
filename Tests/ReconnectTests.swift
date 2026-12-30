@@ -551,6 +551,25 @@ check("SA 事件與放棄重送算變動", ["10[IKE] <vpn1|1> deleting IKE_SA vp
 check("DPD 探測不算變動", !["13[IKE] <vpn3|1> sending DPD request", "13[ENC] <vpn3|1> generating INFORMATIONAL request 2613 [ ]",
       "07[NET] <vpn3|1> received packet: from 203.0.113.1[4500] to 192.0.2.2[4500] (80 bytes)"].contains(where: CharonLogWatcher.signalsChange))
 
+// 本機主動收掉的通道（自動分流撤回、手動 swanctl terminate）不算閘道失敗
+do {
+    let t0 = Date(timeIntervalSince1970: 1_000_000)
+    var local = LocalTeardowns()
+    local.observe(["2026-01-02 03:04:05 14[CFG] vici terminate IKE_SA 'vpn2'"], now: t0)
+    check("本機終止：認得是哪一台", local.covers("vpn2", now: t0.addingTimeInterval(1)) && !local.covers("vpn1", now: t0))
+    check("本機終止：過了時效不算", !local.covers("vpn2", now: t0.addingTimeInterval(LocalTeardowns.window + 1)))
+    local.clear()
+    check("本機終止：新連線建立後清掉", !local.covers("vpn2", now: t0))
+    local.observe(["13[IKE] <vpn2|1> received DELETE for IKE_SA vpn2[1]", "09[IKE] <vpn2|1> giving up after 5 retransmits",
+                   "09[IKE] <vpn2|1> deleting IKE_SA vpn2[1]"], now: t0)
+    check("本機終止：閘道刪除與失聯不算", !local.covers("vpn2", now: t0))
+    let gateway = LocalTeardowns.quickDrop(upFor: 8, local: false), own = LocalTeardowns.quickDrop(upFor: 8, local: true)
+    check("快速斷線：閘道斷的要退避也記失敗", gateway.backoff && gateway.recordFailure)
+    check("快速斷線：本機收掉的仍退避、不記失敗", own.backoff && !own.recordFailure)
+    let stable = LocalTeardowns.quickDrop(upFor: 120, local: false)
+    check("穩定後斷線：不退避也不記", !stable.backoff && !stable.recordFailure)
+}
+
 // 網路回呼：內容沒變不算換網路
 var net = NetworkSignature()
 check("第一次回呼算變動", net.changed(to: ["192.0.2.2", "198.51.100.3"]))

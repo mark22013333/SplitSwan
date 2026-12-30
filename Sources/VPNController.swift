@@ -387,6 +387,34 @@ enum StatusPoll {
     }
 }
 
+/// 記住最近由本機主動終止的連線（charon 紀錄的 `vici terminate`）。自動分流撤回公司通道走這條，
+/// 閘道踢線、失聯不會有這行
+struct LocalTeardowns {
+    static let window: TimeInterval = 15
+    private var seen: [String: Date] = [:]
+
+    mutating func observe(_ lines: [String], now: Date = Date()) {
+        for line in lines {
+            guard let r = line.range(of: "vici terminate IKE_SA '") else { continue }
+            let name = line[r.upperBound...].prefix { $0 != "'" }
+            seen[String(name)] = now
+        }
+    }
+
+    func covers(_ connection: String, now: Date = Date()) -> Bool {
+        seen[connection].map { (0..<Self.window).contains(now.timeIntervalSince($0)) } ?? false
+    }
+
+    mutating func clear() { seen = [:] }
+
+    /// 連上後就斷掉的處置。太快斷掉一律退避（本機反覆收掉時也不能無間斷重連）；
+    /// 只有閘道那邊斷的才記失敗
+    static func quickDrop(upFor: TimeInterval, local: Bool) -> (backoff: Bool, recordFailure: Bool) {
+        let quick = upFor < 60
+        return (quick, quick && !local)
+    }
+}
+
 /// NWPathMonitor 在內容沒變時也會每隔幾秒回呼（實測 60 秒 6 次），不能每次回呼都當成換網路
 struct NetworkSignature {
     private var last: [String]?
@@ -528,9 +556,13 @@ final class VPNController: ObservableObject {
     private var lastStatusAt = Date.distantPast
     private var settleUntil = Date.distantPast
     private var networkSignature = NetworkSignature()
+    private var localTeardowns = LocalTeardowns()
     private lazy var charonLog: CharonLogWatcher = {
         let watcher = CharonLogWatcher(path: ConfigStore.charonLogPath) { [weak self] in self?.handleSAEvent() }
-        watcher.onLines = { LogStore.shared.strongSwan($0) }
+        watcher.onLines = { [weak self] in
+            self?.localTeardowns.observe($0)
+            LogStore.shared.strongSwan($0)
+        }
         return watcher
     }()
     private var pathDebounce: Task<Void, Never>?
@@ -729,6 +761,8 @@ final class VPNController: ObservableObject {
         }
         let wasFirst = !firstRefreshDone
         firstRefreshDone = true
+        // 連上了：之前的終止紀錄（含 up 前清掉舊連線的那幾筆）與這條新連線無關
+        if new.state.isConnected, !old.isConnected { localTeardowns.clear() }
         checkDrop(new.state)
         // 連線穩定超過 60 秒才把退避歸零；連上沒多久就被踢，下次重試仍照退避間隔
         if new.state.isConnected, Date().timeIntervalSince(lastUpAt) > 60 { backoffStep = 0 }
@@ -738,15 +772,18 @@ final class VPNController: ObservableObject {
         switch new.state {
         case .disconnected:
             guard retryTask == nil, networkUp else { break }
-            if old.isConnected, Date().timeIntervalSince(lastUpAt) < 60 {
+            var teardown = false
+            if case .connected(let c, _) = old { teardown = localTeardowns.covers(c) }
+            let drop = LocalTeardowns.quickDrop(upFor: Date().timeIntervalSince(lastUpAt), local: teardown)
+            if old.isConnected, drop.backoff {
                 // 連上不到 60 秒就失聯（例：被閘道踢掉）：視為失敗，照退避間隔重試，避免無間斷重連
                 note("連上 \(Int(Date().timeIntervalSince(lastUpAt))) 秒就失聯，改走退避重試")
-                if case .connected(let c, _) = old { recordLateFailure(connection: c, why: "連上不到 60 秒就失聯") }
+                if drop.recordFailure, case .connected(let c, _) = old { recordLateFailure(connection: c, why: "連上不到 60 秒就失聯") }
                 scheduleRetry()
             } else {
                 // App 啟動時、或通道失聯（dpd_action = clear 會移除 SA）→ 重連
                 runConnectSequence(nextOrder(),
-                                   reason: wasFirst ? "啟動時接回" : (old.isConnected ? "通道失聯" : "重試"))
+                                   reason: wasFirst ? "啟動時接回" : (teardown ? "通道由本機收掉" : (old.isConnected ? "通道失聯" : "重試")))
             }
         case .connecting:
             // 卡在連線中超過 30 秒：視為一次失敗（規格 §3.3）；啟動時看到 connecting 也走這條，不直接 up
@@ -947,7 +984,7 @@ final class VPNController: ObservableObject {
                 let repair = RouteRepair.parse(out, gateway: n)
                 for s in VIPRepair.notes(out, gateway: n) + RouteRepair.notes(out, gateway: n) { self.note(s) }
                 if code == 0 {
-                    ok = true; self.lastUpAt = Date(); self.note("VPN\(n) 已連線")
+                    ok = true; self.lastUpAt = Date(); self.localTeardowns.clear(); self.note("VPN\(n) 已連線")
                     routeWarning = repair?.warning
                     break
                 }
