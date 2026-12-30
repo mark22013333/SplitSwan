@@ -354,7 +354,7 @@ bash make-dmg.sh          # 編譯並打包成 dist/SplitSwan-<版本>.dmg
 
 - 版本號在 `build.sh` 開頭的 `VERSION`、`BUILD_NUM`。
 - 單元測試：`bash Tests/run-tests.sh`（不連 VPN、不需要 sudo、不寫入系統設定）。涵蓋自動重連、斷線通知判定、閘道排序、加密匯出入、注入攻擊回歸測試、網段格式轉換、診斷報告的密碼遮蔽、檢查更新的版本比較、一鍵更新的簽章驗證與替換流程。
-- 輔助程式 `logtrim` 的截斷測試：`bash tools/test-logtrim.sh`（一般權限，在暫存目錄操作副本）。
+- 輔助程式 `logtrim` 的截斷與保留天數測試：`bash tools/test-logtrim.sh`（一般權限，在暫存目錄操作 `tools/external-vpn/company-backend` 的副本）。
 - 輔助程式連線失敗原因分類的測試：`bash tools/test-classify.sh`（一般權限，用假的 swanctl 跑副本，不連 VPN）。
 - 輔助程式「路由沒走 utun 時重啟 charon」的測試：`bash tools/test-stale-route.sh`（一般權限，用假的 swanctl、charon、route 跑副本，不連 VPN、不碰真的 charon）。
 - 輔助程式 `up`／`down` 調整 `net.necp.pass_keepalives` 的測試：`bash tools/test-keepalive-hold.sh`（一般權限，用假的 sysctl 與 route-helper 跑副本，不碰真的系統設定）。
@@ -441,7 +441,7 @@ swanctl ──vici──▶ charon（strongSwan daemon，root）──IKEv2─�
 | `tools/release-sign.swift` | 發版時簽署 dmg（私鑰不在 repo） |
 | `tools/make-icon.swift` | 產生 App 圖示 |
 | `tools/test-dpd.sh` | 實機測試自動重連：暫時封鎖閘道，量失聯偵測與恢復秒數（需 sudo） |
-| `tools/test-logtrim.sh` | 測試輔助程式的 `logtrim` 截斷（一般權限，使用副本） |
+| `tools/test-logtrim.sh` | 測試 `logtrim` 的截斷與保留天數（一般權限，使用 `company-backend` 副本） |
 | `tools/test-classify.sh` | 測試輔助程式的連線失敗原因分類與 `up` 輸出格式（一般權限，使用副本與假 swanctl） |
 | `tools/test-stale-route.sh` | 測試輔助程式 `up` 的路由檢查與重啟 charon（一般權限，使用副本與假 swanctl／charon／route） |
 | `tools/test-keepalive-hold.sh` | 測試輔助程式 `up`／`down` 調整與還原 `net.necp.pass_keepalives`（一般權限，使用副本與假 sysctl） |
