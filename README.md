@@ -69,7 +69,7 @@ macOS 狀態列的 VPN 工具，用開源的 [strongSwan](https://www.strongswan
 - 斷線通知：第一次需要時會詢問是否允許通知，請按「允許」。可以在「設定」頁關閉「VPN 中斷時通知」。手動斷線、睡眠喚醒後 30 秒內自動接回的情況不會通知
 - 關掉視窗 App 會繼續在狀態列執行。要完全結束，從狀態列選「結束 SplitSwan」
 - 連線失敗原因：連不上時「連線」頁會直接寫出原因，例如「帳號、密碼或預先共用金鑰（PSK）錯誤」「加密參數與閘道不符」「通道網段不被閘道接受」「閘道沒有回應或連不到」。系統元件是舊版時只會顯示「連線失敗」，到「環境檢查」按系統元件的「更新」即可
-- 連線紀錄：「連線」頁下方可展開，顯示 strongSwan 的協商過程與 App 的動作（連線、重試、重建通道），可拷貝給管理者。App 的動作另外存在 `~/Library/Logs/SplitSwan/app.log`（只有自己能讀，超過 1 MB 自動只留最後一段），App 重開後仍可查
+- 連線紀錄：「連線」頁下方可展開，顯示 strongSwan 的協商過程（讀 charon 紀錄檔）與 App 的動作（連線、重試、重建通道），可拷貝給管理者。App 的動作另外存在 `~/Library/Logs/SplitSwan/app.log`（只有自己能讀，超過 1 MB 自動只留最後一段），App 重開後仍可查
 - 診斷報告：「環境檢查」頁按「產生診斷報告」，約數秒後在桌面產生 `SplitSwan-診斷-<時間>.txt` 並在 Finder 中選取，不會中斷連線。報告含 charon log 與 App 動作紀錄的最後一段，不含密碼與 PSK，但含閘道位址與通道網段，只傳給管理者
 - 開機自動啟動：「設定」頁打開「登入時自動啟動」
 - 版本與更新：「關於」頁顯示目前版本，可以拷貝版本資訊（回報問題時附上），按「檢查更新」會查 GitHub 上的最新版本。有新版本時按「下載並安裝」：App 會下載、驗證發布者的數位簽章，再取代目前的 App 並重新開啟，VPN 連線不會中斷；簽章不符就不安裝。勾選「每天自動檢查更新」（預設不勾選）會每天檢查一次，有新版本時顯示在狀態列選單，但不會自動安裝。App 要放在「應用程式」資料夾才能一鍵更新
@@ -388,7 +388,7 @@ SplitSwan.app（狀態列＋主視窗，一般使用者權限）
    │  ├─ 讀 ~/.config/splitswan/company.env（公司設定）
    │  ├─ 直接讀寫 /opt/homebrew/etc/swanctl/{swanctl.conf, conf.d/secrets.conf}
    │  ├─ 直接寫 /opt/homebrew/etc/strongswan.d/splitswan.conf（重送參數與 filelog）
-   │  ├─ 直接讀 /var/log/splitswan/charon.log（診斷報告用）
+   │  ├─ 直接讀 /var/log/splitswan/charon.log（連線紀錄畫面、狀態變化偵測、診斷報告）
    │  └─ sudo -n（sudoers 只對這一支程式免密碼）
    ▼
 /usr/local/libexec/splitswan-helper（root 擁有的輔助程式，只接受固定幾種參數）
@@ -397,9 +397,10 @@ SplitSwan.app（狀態列＋主視窗，一般使用者權限）
 swanctl ──vici──▶ charon（strongSwan daemon，root）──IKEv2──▶ FortiGate
 ```
 
-- App 本身不碰 root 權限，需要 root 的動作都集中在輔助程式裡。它只接受 `status`、`up [auto|1|2|3]`、`down`、`reload`、`reload-settings`、`log`、`sas`、`logtrim`，其他參數一律拒絕。
+- App 本身不碰 root 權限，需要 root 的動作都集中在輔助程式裡。它只接受 `status`、`up [auto|1|2|3]`、`down`、`reload`、`reload-settings`、`log`、`sas`、`logtrim`，其他參數一律拒絕（`log` 只保留給舊版 App）。
+- 連線狀態查詢要經 `sudo` 啟動多個程序，是耗電的主要來源，所以 App 改由紀錄檔事件觸發：紀錄出現連線狀態變化就立刻查。通道穩定或你按了斷線時每 60 秒保底查一次；紀錄檔超過 30 秒沒寫入時每 10 秒查一次；連線中、重試中、剛換網路時每 3 秒查一次。
 - 設定檔放在使用者可寫入的目錄，App 直接寫入，存檔後呼叫 `reload` 讓 charon 重新載入。已經連著的通道不受影響，下次連線才套用。重送參數與 log 設定改變時另外呼叫 `reload-settings`。
-- charon 的 log 寫到 `/var/log/splitswan/charon.log`（等級 1，不含金鑰）。目錄由 `install-root.sh` 建立並歸 root 所有；檔案沒有輪替功能，改由輔助程式 `logtrim` 在每次連線前與每小時檢查，保留最近 7 天（最舊一行超過 8 天時才重寫，約一天一次），另有 50 MB 上限，超過時只留最後 40 MB。App 沒開時不清理，下次開啟時一併處理。「連線」頁的連線紀錄也直接讀這個檔。
+- charon 的 log 寫到 `/var/log/splitswan/charon.log`（等級 1，不含金鑰）。目錄由 `install-root.sh` 建立並歸 root 所有；檔案沒有輪替功能，改由輔助程式 `logtrim` 在每次連線前與每小時檢查，保留最近 7 天（最舊一行超過 8 天時才重寫，約一天一次），另有 50 MB 上限，超過時只留最後 40 MB。App 沒開時不清理，下次開啟時一併處理。「連線」頁的連線紀錄也直接讀這個檔；雙 VPN 模式的 strongSwan 寫同一個檔。
 - 系統元件的安裝腳本內附在 App 裡（`Contents/Resources/install-root.sh`），由「環境檢查」頁透過 macOS 管理員授權執行。App 會比對已安裝的輔助程式與內附版本，不同就顯示「需要更新」。
 
 ### VPN 參數
