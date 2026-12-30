@@ -558,7 +558,7 @@ final class VPNController: ObservableObject {
         LogStore.shared.setFollowing(charonLog.isOpen)
         // F3：App 執行中每小時控制一次 charon log 大小（規格 §5.3）
         logTrimTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
-            Task { await VPNController.trimCharonLog() }
+            Task { @MainActor [weak self] in await self?.trimCharonLog() }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
                                                           object: nil, queue: .main) { [weak self] _ in
@@ -922,7 +922,7 @@ final class VPNController: ObservableObject {
         note("開始連線（\(reason)）：依序嘗試 \(order.map { "VPN\($0)" }.joined(separator: " → "))")
         opTask = Task {
             // F3：每次連線嘗試前控制 charon log 大小（規格 §5.3）；舊版輔助程式不認得，結果一律不管
-            await Self.trimCharonLog()
+            await trimCharonLog()
             var ok = false
             var admission: CompanyAdmissionFailure?
             var reasons: [Int: ConnectFailReason] = [:]   // A1：各台的失敗原因（舊版輔助程式沒有）
@@ -1162,8 +1162,10 @@ final class VPNController: ObservableObject {
 
     /// 輔助程式 logtrim：charon log 太大時就地截斷。舊版輔助程式會回 usage 錯誤，
     /// sudo 失敗也一樣，都安靜略過，不影響連線
-    nonisolated static func trimCharonLog() async {
-        _ = await runHelper(["logtrim"])
+    func trimCharonLog() async {
+        charonLog.pause()
+        defer { charonLog.resume() }
+        _ = await Self.runHelper(["logtrim"])
     }
 
     /// 執行外部指令並收集輸出。timeout 為 nil 時不限時（brew install、管理者授權視窗要等使用者）；

@@ -165,12 +165,8 @@ final class CharonLogWatcher {
     /// 新寫入的完整行（連線紀錄畫面用）
     var onLines: (([String]) -> Void)?
     var isOpen: Bool { source != nil }
-    /// logtrim 整理時檔案先縮小、再分段寫回舊內容；這段期間不解析，否則舊紀錄會被當成新行
-    private var rewriteQuietUntil = Date.distantPast
-    private var rewriteDeadline = Date.distantPast
-    /// 寫回停止超過這麼久就算整理完；最多等 rewriteLimit，避免紀錄一直在寫時永遠不顯示
-    private nonisolated static let rewriteQuiet: TimeInterval = 1
-    private nonisolated static let rewriteLimit: TimeInterval = 5
+    /// 暫停中的次數（每小時與連線前的整理可能重疊）
+    private var paused = 0
     /// 超過這麼久沒寫入就不算監看中：charon 當掉、或換成不寫這個檔的設定（舊版系統元件的雙 VPN 模式沒有 filelog）。
     /// 通道閒置時 DPD 每 10 秒寫一次；有流量時不送 DPD，可能安靜，這時退回短間隔查詢
     nonisolated static let quietLimit: TimeInterval = 30
@@ -227,10 +223,8 @@ final class CharonLogWatcher {
         // 只改屬性、大小沒變：不算寫入
         guard end != offset else { return }
         lastWrite = Date()
-        let shrank = end < offset
-        if shrank { rewriteDeadline = lastWrite.addingTimeInterval(Self.rewriteLimit) }
-        if shrank || (lastWrite < rewriteQuietUntil && lastWrite < rewriteDeadline) {
-            rewriteQuietUntil = lastWrite.addingTimeInterval(Self.rewriteQuiet)
+        // 整理紀錄期間（pause）或檔案縮小：不解析，避免舊紀錄被當成新行
+        if paused > 0 || end < offset {
             offset = end
             onSAChange()
             return
@@ -252,6 +246,17 @@ final class CharonLogWatcher {
         offset += UInt64(data.distance(from: data.startIndex, to: lastNewline) + 1)
         emit(data[...lastNewline])
         if Self.signalsChange(String(decoding: data[...lastNewline], as: UTF8.self)) { onSAChange() }
+    }
+
+    /// App 自己要整理紀錄（logtrim 清空後寫回舊內容）前呼叫；與 resume 成對
+    func pause() { paused += 1 }
+
+    /// 寫回的內容跳過，從目前檔尾接著看。期間的事件行可能沒看到，所以回報一次有變動
+    func resume() {
+        paused -= 1
+        guard paused == 0, let handle, let end = try? handle.seekToEnd(), end != offset else { return }
+        offset = end
+        onSAChange()
     }
 
     private func emit(_ data: Data) {

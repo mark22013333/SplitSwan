@@ -89,22 +89,33 @@ bash "$d/helper" logtrim >/dev/null; rc=$?
 grep -qE '^LOG_DAYS=7 ' "$SRC" && grep -qF 'LOG_MAX=$((50 * 1024 * 1024))' "$SRC" && grep -qF 'LOG_KEEP=$((40 * 1024 * 1024))' "$SRC"
 check "正式值：7 天、上限 50 MB、超過時保留 40 MB" $?
 
-# 3c. 鎖與失敗
+# 3c. 鎖、中斷與失敗
 d=$(mk lock); mkdir -p "$d/logdir"; F="$d/logdir/charon.log"
 fill "$F" $((2500 * 1024)); m1=$(md5 -q "$F")
-sleep 20 & holder=$!
-echo "$holder" >"$d/logdir/.lock-trim"
+/usr/bin/perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; sleep 20' "$d/logdir/.lock-trim" & holder=$!
+sleep 0.5
 out=$(bash "$d/helper" logtrim); rc=$?
 [ "$rc" = 0 ] && [ "$out" = "ok logtrim busy" ] && [ "$(md5 -q "$F")" = "$m1" ]; check "另一個清理進行中 → 略過、內容不變（${out}）" $?
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+: >"$d/logdir/.trim.stale"
 bash "$d/helper" logtrim >/dev/null; rc=$?
-[ "$rc" = 0 ] && [ "$(stat -f %z "$F")" -le $((1024 * 1024 + 100)) ] && [ ! -e "$d/logdir/.lock-trim" ]; check "持有者已結束的舊鎖自動接手，完成後移除" $?
+[ "$rc" = 0 ] && [ "$(stat -f %z "$F")" -le $((1024 * 1024 + 100)) ]; check "持有者結束後鎖自動釋放" $?
+[ ! -e "$d/logdir/.trim.stale" ] && [ ! -e "$d/logdir/charon.log.bak" ]; check "清掉上次殘留的暫存檔，成功後不留備份" $?
+d=$(mk term); mkdir -p "$d/logdir"; F="$d/logdir/charon.log"
+fill "$F" $((2500 * 1024))
+sed -i '' 's/cat "\$bak" >>"\$LOGFILE"/{ sleep 2; cat "$bak" >>"$LOGFILE"; }/' "$d/helper"
+grep -qF '{ sleep 2; cat "$bak"' "$d/helper" || { echo "中斷情境替換失敗"; exit 1; }
+bash "$d/helper" logtrim >/dev/null 2>&1 & worker=$!
+for _ in $(seq 1 50); do [ -e "$d/logdir/charon.log.bak" ] && [ ! -s "$F" ] && break; sleep 0.1; done
+[ ! -s "$F" ]; check "正對照：已清空、尚未寫回" $?
+kill -TERM "$worker" 2>/dev/null; wait "$worker" 2>/dev/null
+[ "$(stat -f %z "$F")" -gt $((1000 * 1024)) ]; check "寫回期間收到 TERM → 仍寫完" $?
 d=$(mk failfilter); mkdir -p "$d/logdir"; F="$d/logdir/charon.log"
 fill "$F" $((2500 * 1024)); m1=$(md5 -q "$F")
 sed -i '' 's/LC_ALL=C awk -v c=/LC_ALL=C false -v c=/' "$d/helper"
 grep -q 'LC_ALL=C false -v c=' "$d/helper" || { echo "失敗情境替換失敗"; exit 1; }
 out=$(bash "$d/helper" logtrim); rc=$?
-[ "$rc" != 0 ] && [ "${out#fail logtrim}" != "$out" ] && [ "$(md5 -q "$F")" = "$m1" ] && [ -z "$(find "$d/logdir" -name '.trim.*' -o -name '.lock-trim')" ]; check "整理失敗 → 回報 fail、紀錄不變、不留暫存檔與鎖" $?
+[ "$rc" != 0 ] && [ "${out#fail logtrim}" != "$out" ] && [ "$(md5 -q "$F")" = "$m1" ] && [ -z "$(find "$d/logdir" -name '.trim.*')" ]; check "整理失敗 → 回報 fail、紀錄不變、不留暫存檔" $?
 
 # 4. log 檔是 symlink → 拒絕，目標不受影響
 d=$(mk symfile); mkdir -p "$d/logdir"; T="$d/target.txt"
