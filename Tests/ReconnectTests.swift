@@ -552,6 +552,13 @@ check("SA 事件與放棄重送算變動", ["10[IKE] <vpn1|1> deleting IKE_SA vp
 check("DPD 探測不算變動", !["13[IKE] <vpn3|1> sending DPD request", "13[ENC] <vpn3|1> generating INFORMATIONAL request 2613 [ ]",
       "07[NET] <vpn3|1> received packet: from 203.0.113.1[4500] to 192.0.2.2[4500] (80 bytes)"].contains(where: CharonLogWatcher.signalsChange))
 
+// 網路回呼：內容沒變不算換網路
+var net = NetworkSignature()
+check("第一次回呼算變動", net.changed(to: ["192.0.2.2", "198.51.100.3"]))
+check("同一組位址（順序不同）不算變動", !net.changed(to: ["198.51.100.3", "192.0.2.2"]))
+check("換位址算變動", net.changed(to: ["192.0.2.9"]))
+check("斷網與恢復都算變動", net.changed(to: []) && net.changed(to: ["192.0.2.9"]))
+
 // 紀錄檔監看：真的寫檔，等主佇列事件
 do {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("charonlog-\(UUID().uuidString)")
