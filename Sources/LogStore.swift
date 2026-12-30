@@ -207,3 +207,83 @@ final class LogStore: ObservableObject {
         if lines.count > maxLines { lines.removeFirst(lines.count - maxLines) }
     }
 }
+
+/// 監看 charon 的 filelog，有新行就通知。檔案是 644，不需 root；charon 每行都 flush（flush_line = yes）。
+/// `helper log` 的串流不能取代它：swanctl 接管線時整批緩衝
+@MainActor
+final class CharonLogWatcher {
+    private let path: String
+    private let onSAChange: () -> Void
+    private var source: DispatchSourceFileSystemObject?
+    private var handle: FileHandle?
+    private var offset: UInt64 = 0
+    private var lastWrite = Date.distantPast
+    /// 超過這麼久沒寫入就不算監看中：charon 當掉、或換成不寫這個檔的設定（雙 VPN 模式沒有 filelog）。
+    /// 通道閒置時 DPD 每 10 秒寫一次；有流量時不送 DPD，可能安靜，這時退回短間隔查詢
+    nonisolated static let quietLimit: TimeInterval = 30
+    private static let maxRead: UInt64 = 64 * 1024
+
+    /// 只開得到檔案不算：要最近真的被寫入過
+    func isLive(now: Date = Date()) -> Bool {
+        source != nil && (0..<Self.quietLimit).contains(now.timeIntervalSince(lastWrite))
+    }
+
+    init(path: String, onSAChange: @escaping () -> Void) {
+        self.path = path
+        self.onSAChange = onSAChange
+    }
+
+    /// charon 紀錄中代表 SA 可能變動的行；平常每 10 秒一次的 DPD 探測不含這些字
+    nonisolated static func signalsChange(_ text: String) -> Bool {
+        ["IKE_SA", "CHILD_SA", "giving up", "SIGTERM", "Starting IKE charon"].contains { text.contains($0) }
+    }
+
+    /// 還沒開就開。檔案在 charon 第一次啟動後才存在，所以呼叫端要定期呼叫
+    func start() {
+        guard source == nil, let h = FileHandle(forReadingAtPath: path),
+              let end = try? h.seekToEnd() else { return }
+        handle = h
+        offset = end
+        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: h.fileDescriptor,
+                                                            // 純截斷只發 attrib，不發 write
+                                                            eventMask: [.write, .extend, .attrib, .delete, .rename, .revoke], queue: .main)
+        src.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.handleEvent() }
+        }
+        src.setCancelHandler { try? h.close() }
+        source = src
+        src.resume()
+    }
+
+    func stop() {
+        source?.cancel()
+        source = nil
+        handle = nil
+        lastWrite = .distantPast
+    }
+
+    private func handleEvent() {
+        guard let source, let handle else { return }
+        // 檔案被換掉或刪掉：放掉舊的，下次 start() 開新的
+        if !source.data.isDisjoint(with: [.delete, .rename, .revoke]) {
+            stop()
+            onSAChange()
+            return
+        }
+        guard let end = try? handle.seekToEnd() else { return stop() }
+        // 只改屬性、大小沒變：不算寫入
+        guard end != offset else { return }
+        lastWrite = Date()
+        // logtrim 就地截斷，或一次多到讀不完：不解析內容，直接當成有變動
+        if end < offset || end - offset > Self.maxRead {
+            offset = end
+            onSAChange()
+            return
+        }
+        guard (try? handle.seek(toOffset: offset)) != nil,
+              let data = try? handle.read(upToCount: Int(end - offset)),
+              let lastNewline = data.lastIndex(of: 0x0A) else { return }   // 還沒寫完一整行，下次一起讀
+        offset += UInt64(data.distance(from: data.startIndex, to: lastNewline) + 1)
+        if Self.signalsChange(String(decoding: data[...lastNewline], as: UTF8.self)) { onSAChange() }
+    }
+}

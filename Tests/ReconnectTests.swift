@@ -535,14 +535,72 @@ check("設定基準通知：VPN 通知與一般外掛通知不開設定", DropNo
 
 // 狀態查詢節奏：通道穩定才放慢
 let up = VPNState.connected("vpn1", "10.0.0.2")
-func due(_ s: VPNState, want: Bool = true, after: TimeInterval, path: TimeInterval = 3600) -> Bool {
-    StatusPoll.due(state: s, wantConnected: want, sinceLast: after, sincePathChange: path)
+func due(_ s: VPNState, want: Bool = true, after: TimeInterval, settling: Bool = false, watching: Bool = true) -> Bool {
+    StatusPoll.due(state: s, wantConnected: want, sinceLast: after, settling: settling, watching: watching)
 }
-check("已連線：3、6 秒不查", !due(up, after: 3) && !due(up, after: 6))
-check("已連線：第三輪要查（容許計時器誤差）", due(up, after: 9.2))
+check("已連線且有監看：30 秒不查", !due(up, after: 30))
+check("已連線且有監看：滿 60 秒保底查一次（容許計時器誤差）", due(up, after: 59.2))
+check("已連線但監看不到：約 10 秒查一次", !due(up, after: 6, watching: false) && due(up, after: 9.2, watching: false))
+check("事件或網路變動後的安定期：3 秒查", due(up, after: 3, settling: true))
 check("不想連且未連線：放慢", !due(.disconnected, want: false, after: 3))
 check("想連但未連線：3 秒查", due(.disconnected, after: 3))
 check("連線中：3 秒查", due(.connecting("vpn1"), after: 3))
 check("輔助程式未安裝：3 秒查", due(.helperMissing, after: 3))
-check("網路剛變動 60 秒內：已連線也 3 秒查", due(up, after: 3, path: 59) && !due(up, after: 3, path: 60))
+check("系統時間往回調：照查", due(up, after: -3600))
+check("SA 事件與放棄重送算變動", ["10[IKE] <vpn1|1> deleting IKE_SA vpn1[1]", "09[IKE] closing CHILD_SA corp{1}",
+      "11[IKE] giving up after 5 retransmits", "00[DMN] SIGTERM received, shutting down", "00[DMN] Starting IKE charon daemon"].allSatisfy(CharonLogWatcher.signalsChange))
+check("DPD 探測不算變動", !["13[IKE] <vpn3|1> sending DPD request", "13[ENC] <vpn3|1> generating INFORMATIONAL request 2613 [ ]",
+      "07[NET] <vpn3|1> received packet: from 203.0.113.1[4500] to 192.0.2.2[4500] (80 bytes)"].contains(where: CharonLogWatcher.signalsChange))
+
+// 紀錄檔監看：真的寫檔，等主佇列事件
+do {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("charonlog-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let file = dir.appendingPathComponent("charon.log")
+    var changes = 0
+    let w = CharonLogWatcher(path: file.path) { changes += 1 }
+    // 等條件成立（最多 3 秒）；不預期有變化時固定等一小段
+    func pump(until done: (() -> Bool)? = nil) async {
+        for _ in 0..<150 {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            if let done, done() { return }
+            if done == nil { break }
+        }
+        if done == nil { try? await Task.sleep(nanoseconds: 300_000_000) }
+    }
+    func append(_ text: String, until done: (() -> Bool)? = nil) async {
+        let h = FileHandle(forWritingAtPath: file.path)!
+        _ = try! h.seekToEnd(); try! h.write(contentsOf: Data(text.utf8)); try! h.close()
+        await pump(until: done)
+    }
+    w.start()
+    check("監看：檔案不存在時不算監看中", !w.isLive())
+    FileManager.default.createFile(atPath: file.path, contents: Data("deleting IKE_SA old\n".utf8))
+    w.start(); await pump()
+    check("監看：開檔前的舊行不觸發，還沒看過寫入不算監看中", changes == 0 && !w.isLive())
+    await append("13[IKE] sending DPD request\n", until: { w.isLive() })
+    check("監看：一般行不觸發，但開始算監看中", changes == 0 && w.isLive())
+    check("監看：30 秒沒寫入就不算監看中（當掉、換成不寫紀錄的設定）",
+          !w.isLive(now: Date().addingTimeInterval(CharonLogWatcher.quietLimit + 1)))
+    await append("10[IKE] deleting IKE")
+    check("監看：半行先不處理", changes == 0)
+    await append("_SA vpn1[1]\n", until: { changes == 1 })
+    check("監看：整行寫完就觸發", changes == 1)
+    let t = FileHandle(forWritingAtPath: file.path)!
+    try! t.truncate(atOffset: 0); try! t.close(); await pump(until: { changes >= 2 })
+    check("監看：就地截斷當成有變動，之後照常讀", changes >= 2)
+    let before = changes
+    await append("09[IKE] closing CHILD_SA corp{1}\n", until: { changes == before + 1 })
+    check("監看：截斷後的新事件有收到", changes == before + 1)
+    try! FileManager.default.removeItem(at: file); await pump(until: { !w.isLive() })
+    check("監看：檔案刪除後不算監看中", !w.isLive())
+    FileManager.default.createFile(atPath: file.path, contents: Data())
+    w.start()
+    let again = changes
+    await append("11[IKE] giving up after 5 retransmits\n", until: { changes == again + 1 })
+    check("監看：重新開檔後收得到", changes == again + 1 && w.isLive())
+    w.stop()
+    try? FileManager.default.removeItem(at: dir)
+}
+
 print("\n通過 \(pass)，失敗 \(fail)")
