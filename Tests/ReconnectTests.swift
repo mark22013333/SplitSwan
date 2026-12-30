@@ -563,6 +563,11 @@ do {
     local.observe(["13[IKE] <vpn2|1> received DELETE for IKE_SA vpn2[1]", "09[IKE] <vpn2|1> giving up after 5 retransmits",
                    "09[IKE] <vpn2|1> deleting IKE_SA vpn2[1]"], now: t0)
     check("本機終止：閘道刪除與失聯不算", !local.covers("vpn2", now: t0))
+    let gateway = LocalTeardowns.quickDrop(upFor: 8, local: false), own = LocalTeardowns.quickDrop(upFor: 8, local: true)
+    check("快速斷線：閘道斷的要退避也記失敗", gateway.backoff && gateway.recordFailure)
+    check("快速斷線：本機收掉的仍退避、不記失敗", own.backoff && !own.recordFailure)
+    let stable = LocalTeardowns.quickDrop(upFor: 120, local: false)
+    check("穩定後斷線：不退避也不記", !stable.backoff && !stable.recordFailure)
 }
 
 // 網路回呼：內容沒變不算換網路

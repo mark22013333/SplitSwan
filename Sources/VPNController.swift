@@ -406,6 +406,13 @@ struct LocalTeardowns {
     }
 
     mutating func clear() { seen = [:] }
+
+    /// 連上後就斷掉的處置。太快斷掉一律退避（本機反覆收掉時也不能無間斷重連）；
+    /// 只有閘道那邊斷的才記失敗
+    static func quickDrop(upFor: TimeInterval, local: Bool) -> (backoff: Bool, recordFailure: Bool) {
+        let quick = upFor < 60
+        return (quick, quick && !local)
+    }
 }
 
 /// NWPathMonitor 在內容沒變時也會每隔幾秒回呼（實測 60 秒 6 次），不能每次回呼都當成換網路
@@ -767,10 +774,11 @@ final class VPNController: ObservableObject {
             guard retryTask == nil, networkUp else { break }
             var teardown = false
             if case .connected(let c, _) = old { teardown = localTeardowns.covers(c) }
-            if old.isConnected, !teardown, Date().timeIntervalSince(lastUpAt) < 60 {
+            let drop = LocalTeardowns.quickDrop(upFor: Date().timeIntervalSince(lastUpAt), local: teardown)
+            if old.isConnected, drop.backoff {
                 // 連上不到 60 秒就失聯（例：被閘道踢掉）：視為失敗，照退避間隔重試，避免無間斷重連
                 note("連上 \(Int(Date().timeIntervalSince(lastUpAt))) 秒就失聯，改走退避重試")
-                if case .connected(let c, _) = old { recordLateFailure(connection: c, why: "連上不到 60 秒就失聯") }
+                if drop.recordFailure, case .connected(let c, _) = old { recordLateFailure(connection: c, why: "連上不到 60 秒就失聯") }
                 scheduleRetry()
             } else {
                 // App 啟動時、或通道失聯（dpd_action = clear 會移除 SA）→ 重連
@@ -976,7 +984,7 @@ final class VPNController: ObservableObject {
                 let repair = RouteRepair.parse(out, gateway: n)
                 for s in VIPRepair.notes(out, gateway: n) + RouteRepair.notes(out, gateway: n) { self.note(s) }
                 if code == 0 {
-                    ok = true; self.lastUpAt = Date(); self.note("VPN\(n) 已連線")
+                    ok = true; self.lastUpAt = Date(); self.localTeardowns.clear(); self.note("VPN\(n) 已連線")
                     routeWarning = repair?.warning
                     break
                 }
