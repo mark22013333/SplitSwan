@@ -514,7 +514,8 @@ cmd_logtrim() {
 
   # 每小時的清理與連線前的清理可能撞在一起，兩個同時寫回會毀掉紀錄。
   # 用核心的 flock：程序不管怎麼結束都會自動釋放，沒有殘留鎖的問題（macOS 沒有 flock 指令）
-  exec 9>>"$LOGDIR/.lock-trim" || { echo "fail logtrim: 無法開啟鎖檔"; exit 1; }
+  # 鎖檔 600：一般使用者打得開就能持鎖，讓清理一直 busy
+  { exec 9>>"$LOGDIR/.lock-trim" && chmod 600 "$LOGDIR/.lock-trim"; } || { echo "fail logtrim: 無法開啟鎖檔"; exit 1; }
   /usr/bin/perl -MFcntl=:flock -e 'open(my $f, ">>&=", 9) or exit 1; flock($f, LOCK_EX | LOCK_NB) or exit 1' ||
     { exec 9>&-; echo "ok logtrim busy"; return 0; }
   rm -f "$LOGDIR"/.trim.*   # 上次被強制結束時留下的暫存檔
@@ -522,7 +523,7 @@ cmd_logtrim() {
   local size; size=$(stat -f %z "$LOGFILE") || { echo "fail logtrim: 無法讀取大小"; exit 1; }
   # 依系統時間判斷：時間被調快超過 8 天時會清掉仍需要的紀錄。第一個帶時間的行就是最舊的紀錄（格式由 filelog 的 time_format 決定，可直接比字串）
   local oldest expire cutoff over=0
-  oldest=$(LC_ALL=C grep -m1 -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' "$LOGFILE" | cut -c1-19) || true
+  oldest=$(LC_ALL=C grep -a -m1 -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' "$LOGFILE" | cut -c1-19) || true
   expire=$(date -v-"$((LOG_DAYS + 1))"d '+%Y-%m-%d %H:%M:%S') || { echo "fail logtrim: 無法計算日期"; exit 1; }
   cutoff=$(date -v-"$LOG_DAYS"d '+%Y-%m-%d %H:%M:%S') || { echo "fail logtrim: 無法計算日期"; exit 1; }
   if [ "$size" -gt "$LOG_MAX" ]; then over=1; fi

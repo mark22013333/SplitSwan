@@ -89,6 +89,11 @@ bash "$d/helper" logtrim >/dev/null; rc=$?
 grep -qE '^LOG_DAYS=7 ' "$SRC" && grep -qF 'LOG_MAX=$((50 * 1024 * 1024))' "$SRC" && grep -qF 'LOG_KEEP=$((40 * 1024 * 1024))' "$SRC"
 check "正式值：7 天、上限 50 MB、超過時保留 40 MB" $?
 
+d=$(mk nul); mkdir -p "$d/logdir"; F="$d/logdir/charon.log"
+{ printf '\000\000\n'; echo "$(stamp 10d) OLD"; echo "$(stamp 1H) NEW"; } >"$F"
+bash "$d/helper" logtrim >/dev/null
+[ "$(wc -l <"$F" | tr -d ' ')" = 1 ] && [ "$(stat -f %Lp "$d/logdir/.lock-trim")" = 600 ]; check "檔內有 NUL 仍照天數清理；鎖檔 600" $?
+
 # 3c. 鎖、中斷與失敗
 d=$(mk lock); mkdir -p "$d/logdir"; F="$d/logdir/charon.log"
 fill "$F" $((2500 * 1024)); m1=$(md5 -q "$F")
