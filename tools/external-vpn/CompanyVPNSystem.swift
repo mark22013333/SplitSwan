@@ -62,6 +62,16 @@ extension ExternalVPNSystem: CompanyVPNRuntime {
             retransmit_tries = 2
             retransmit_timeout = 2
             retransmit_base = 1.5
+            filelog {
+                splitswan {
+                    path = /var/log/splitswan/charon.log
+                    default = 1
+                    append = yes
+                    flush_line = yes
+                    time_format = %Y-%m-%d %H:%M:%S
+                    ike_name = yes
+                }
+            }
         }
         """
         let path = Self.directory + "/strongswan-dual.conf"

@@ -174,7 +174,7 @@ enum DiagnosticReport {
         return ls.suffix(n).joined(separator: "\n")
     }
 
-    /// 讀檔案尾端最多 maxBytes（log 檔可能到 2 MB，不整份讀進來）。
+    /// 讀檔案尾端最多 maxBytes（log 檔可能到 50 MB，不整份讀進來）。
     /// 從檔案中間開始讀時，丟掉第一個不完整的行
     static func readTail(path: String, maxBytes: Int = logTailBytes) -> LogRead {
         let fm = FileManager.default

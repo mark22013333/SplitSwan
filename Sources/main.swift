@@ -113,8 +113,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .sink { [weak self] _ in self?.renderUpdateItem() }
             .store(in: &bag)
         UpdateCenter.shared.startAutoCheck()
-        // 連線紀錄在 App 內顯示（連線頁），啟動時就開始收，才看得到之前發生的事
-        LogStore.shared.startStreaming()
         // 設定頁換了圖示樣式 → 立刻更新狀態列
         NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .receive(on: RunLoop.main)
@@ -154,7 +152,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
-        LogStore.shared.stop()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
