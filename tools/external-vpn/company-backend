@@ -512,32 +512,49 @@ cmd_logtrim() {
   fi
   if [ "$(stat -f %l "$LOGFILE")" != "1" ]; then echo "fail logtrim: $LOGFILE 有多個 hard link"; exit 1; fi
 
-  local size; size=$(stat -f %z "$LOGFILE") || { echo "fail logtrim: 無法讀取大小"; exit 1; }
-  # 第一個帶時間的行就是最舊的紀錄（格式由 filelog 的 time_format 決定，可直接比字串）
+  # 每小時的清理與連線前的清理可能撞在一起，兩個同時寫回會毀掉紀錄。持有者已結束的鎖直接接手
+  local lock="$LOGDIR/.lock-trim" holder=""
+  if ! ( set -C; echo $$ >"$lock" ) 2>/dev/null; then
+    read -r holder <"$lock" 2>/dev/null || true
+    if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then echo "ok logtrim busy"; return 0; fi
+    rm -f "$lock"
+    ( set -C; echo $$ >"$lock" ) 2>/dev/null || { echo "ok logtrim busy"; return 0; }
+  fi
+
+  local size; size=$(stat -f %z "$LOGFILE") || { rm -f "$lock"; echo "fail logtrim: 無法讀取大小"; exit 1; }
+  # 依系統時間判斷：時間被調快超過 8 天時會清掉仍需要的紀錄。第一個帶時間的行就是最舊的紀錄（格式由 filelog 的 time_format 決定，可直接比字串）
   local oldest expire cutoff over=0
   oldest=$(LC_ALL=C grep -m1 -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' "$LOGFILE" | cut -c1-19) || true
-  expire=$(date -v-"$((LOG_DAYS + 1))"d '+%Y-%m-%d %H:%M:%S') || { echo "fail logtrim: 無法計算日期"; exit 1; }
-  cutoff=$(date -v-"$LOG_DAYS"d '+%Y-%m-%d %H:%M:%S') || { echo "fail logtrim: 無法計算日期"; exit 1; }
+  expire=$(date -v-"$((LOG_DAYS + 1))"d '+%Y-%m-%d %H:%M:%S') || { rm -f "$lock"; echo "fail logtrim: 無法計算日期"; exit 1; }
+  cutoff=$(date -v-"$LOG_DAYS"d '+%Y-%m-%d %H:%M:%S') || { rm -f "$lock"; echo "fail logtrim: 無法計算日期"; exit 1; }
   if [ "$size" -gt "$LOG_MAX" ]; then over=1; fi
   if [ "$over" = 1 ] || { [ -n "$oldest" ] && [[ "$oldest" < "$expire" ]]; }; then
     # 整份都沒有時間戳時不做天數過濾，否則會清空
     [ -n "$oldest" ] || cutoff=""
     # 暫存檔放在 root 擁有的 log 目錄裡，一般使用者碰不到
-    TRIM_TMP=$(mktemp "$LOGDIR/.trim.XXXXXX") || { echo "fail logtrim: 無法建立暫存檔"; exit 1; }
+    TRIM_TMP=$(mktemp "$LOGDIR/.trim.XXXXXX") || { rm -f "$lock"; echo "fail logtrim: 無法建立暫存檔"; exit 1; }
     # 任何方式結束（含被中斷）都清掉暫存檔
-    trap 'rm -f "$TRIM_TMP"' EXIT
-    trap 'rm -f "$TRIM_TMP"; exit 1' INT TERM HUP
+    trap 'rm -f "$TRIM_TMP" "$LOGDIR/.lock-trim"' EXIT
+    trap 'exit 1' INT TERM HUP
     # 超過大小：取最後 LOG_KEEP bytes 並丟掉開頭被切斷的半行；再從第一個沒過期的行起保留
     if { if [ "$over" = 1 ]; then tail -c "$LOG_KEEP" "$LOGFILE" | LC_ALL=C tail -n +2; else cat "$LOGFILE"; fi; } |
        LC_ALL=C awk -v c="$cutoff" 'c == "" || f || (/^[0-9][0-9][0-9][0-9]-/ && substr($0, 1, 19) >= c) { f = 1; print }' >"$TRIM_TMP"; then
-      # 以截斷方式（O_TRUNC）寫回同一個 inode，不換新檔
-      cat "$TRIM_TMP" >"$LOGFILE" || { echo "fail logtrim: 寫回失敗"; exit 1; }
+      # 清空後以附加方式寫回同一個 inode：charon 也是 O_APPEND，寫回期間的新行不會被蓋掉
+      : >"$LOGFILE"
+      if ! cat "$TRIM_TMP" >>"$LOGFILE"; then
+        # 寫不回去時留下整理好的內容
+        mv -f "$TRIM_TMP" "$LOGDIR/charon.log.bak"
+        echo "fail logtrim: 寫回失敗，內容保留在 $LOGDIR/charon.log.bak"; exit 1
+      fi
+    else
+      echo "fail logtrim: 整理失敗（磁碟可能已滿），紀錄未更動"; exit 1
     fi
     rm -f "$TRIM_TMP"
     # 恢復共用的 trap（見檔頭「可被中斷的 swanctl 呼叫」）
     trap on_signal TERM INT HUP
     trap 'cleanup_tmp; kill "$WATCHDOG" 2>/dev/null || true' EXIT
   fi
+  rm -f "$lock"
   chown root:wheel "$LOGFILE" && chmod 644 "$LOGFILE" || { echo "fail logtrim: 無法設定 $LOGFILE 權限"; exit 1; }
   echo "ok logtrim $(stat -f %z "$LOGFILE")"
 }

@@ -605,6 +605,21 @@ do {
     let before = changes
     await append("09[IKE] closing CHILD_SA corp{1}\n", until: { changes == before + 1 })
     check("監看：截斷後的新事件有收到", changes == before + 1)
+    // logtrim 整理時是「清空後分段寫回」：寫回的舊內容不能當成新行
+    try? await Task.sleep(nanoseconds: 1_300_000_000)
+    let old = String(repeating: "07[NET] old line\n", count: 6000)
+    await append(old + old, until: { !seen.isEmpty })
+    try? await Task.sleep(nanoseconds: 1_300_000_000)
+    seen = []
+    let r = FileHandle(forWritingAtPath: file.path)!
+    try! r.truncate(atOffset: 0); try! r.close(); await pump()
+    let beforeRewrite = changes
+    for _ in 0..<2 { await append(old); try? await Task.sleep(nanoseconds: 200_000_000) }
+    check("監看：整理時寫回的舊內容不重播", seen.isEmpty)
+    check("監看：整理期間仍回報有變動（不漏狀態事件）", changes > beforeRewrite)
+    try? await Task.sleep(nanoseconds: 1_300_000_000)
+    await append("12[NET] fresh line\n", until: { !seen.isEmpty })
+    check("監看：整理結束後新行照常顯示", seen == ["12[NET] fresh line"])
     try! FileManager.default.removeItem(at: file); await pump(until: { !w.isLive() })
     check("監看：檔案刪除後不算監看中", !w.isLive())
     FileManager.default.createFile(atPath: file.path, contents: Data())
